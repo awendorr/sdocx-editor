@@ -16,6 +16,9 @@ pub enum Icon {
     More,
     Pages,
     Notes,
+    Mic,
+    Play,
+    Pause,
     Plus,
     Minus,
     Close,
@@ -149,6 +152,25 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, accent: 
             line(&[(5.0, 10.0), (19.0, 10.0)]);
             line(&[(5.0, 14.0), (19.0, 14.0)]);
             line(&[(5.0, 18.0), (13.0, 18.0)]);
+        }
+        Icon::Mic => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(9.0, 3.0), p(15.0, 14.0)),
+                3.0 * s,
+                st,
+                eframe::egui::StrokeKind::Middle,
+            );
+            line(&arc(12.0, 11.0, 6.5, 0.0, 180.0));
+            line(&[(12.0, 17.5), (12.0, 21.0)]);
+            line(&[(8.5, 21.0), (15.5, 21.0)]);
+        }
+        Icon::Play => fill(&[(8.0, 5.0), (19.0, 12.0), (8.0, 19.0)], color),
+        Icon::Pause => {
+            fill(&[(7.0, 5.0), (10.5, 5.0), (10.5, 19.0), (7.0, 19.0)], color);
+            fill(
+                &[(13.5, 5.0), (17.0, 5.0), (17.0, 19.0), (13.5, 19.0)],
+                color,
+            );
         }
         Icon::Plus => {
             line(&[(12.0, 5.0), (12.0, 19.0)]);

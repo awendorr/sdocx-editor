@@ -1,6 +1,7 @@
 //! Re-reads written files with the independent `sdocx` parser.
 
 use crate::Error;
+use crate::i18n::{fill, tr};
 
 #[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
@@ -20,7 +21,7 @@ pub fn verify_bytes(bytes: &[u8]) -> Result<VerifyReport, Error> {
         ..Default::default()
     };
     let parsed = sdocx::parse_bytes_detailed_with_options(bytes, &options)
-        .map_err(|e| Error::Format(format!("Yazılan dosya doğrulanamadı: {e}")))?;
+        .map_err(|e| Error::Format(fill(tr().verify_failed, &[&e])))?;
     let mut r = VerifyReport {
         pages: parsed.document.pages.len(),
         strokes: parsed
@@ -45,10 +46,9 @@ pub fn verify_bytes(bytes: &[u8]) -> Result<VerifyReport, Error> {
         .map(|d| format!("{:?}: {}", d.code, d.message))
         .collect();
     if r.mismatched_hashes > 0 {
-        return Err(Error::Format(format!(
-            "Yazılan dosyada {} bütünlük özeti tutmuyor: {}",
-            r.mismatched_hashes,
-            r.diagnostics.join("; ")
+        return Err(Error::Format(fill(
+            tr().hash_mismatch,
+            &[&r.mismatched_hashes, &r.diagnostics.join("; ")],
         )));
     }
     Ok(r)

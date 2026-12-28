@@ -6,11 +6,16 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, KeyboardShortcut, Margin,
     Modifiers, Pos2, Rect, Sense, Shadow, Stroke as EStroke, StrokeKind, UiBuilder, Vec2,
 };
+use sdocx_edit::i18n::{Lang, fill, set_language, tr};
 use sdocx_edit::{self as model, Element, Note, Page, RenderMode};
 
+use crate::audio;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::worker::{Job, Output, TexKey, Worker};
+
+mod body_text;
+mod recordings;
 
 /// Gap between pages in page units.
 const PAGE_GAP: f32 = 40.0;
@@ -87,6 +92,8 @@ pub struct Settings {
     pub text_color: [u8; 4],
     pub eraser_radius: f32,
     pub last_dir: Option<PathBuf>,
+    /// `None` follows the system language.
+    pub language: Option<Lang>,
     pub dark: bool,
     /// With the dark theme, also show pages dark (display only; files are unchanged).
     pub dark_pages: bool,
@@ -105,6 +112,7 @@ impl Default for Settings {
             text_color: [32, 32, 34, 255],
             eraser_radius: 12.0,
             last_dir: None,
+            language: None,
             dark: false,
             dark_pages: true,
             pen_recent: vec![
@@ -123,6 +131,12 @@ impl Default for Settings {
     }
 }
 
+fn apply_language(choice: Option<Lang>) {
+    set_language(
+        choice.unwrap_or_else(|| Lang::from_locale(&sys_locale::get_locale().unwrap_or_default())),
+    );
+}
+
 fn push_recent(list: &mut Vec<[u8; 4]>, c: [u8; 4]) {
     list.retain(|x| *x != c);
     list.insert(0, c);
@@ -134,10 +148,13 @@ struct Snapshot {
     pages: Vec<Page>,
     title: String,
     body: String,
+    /// The stored text with its formatting.
+    text: Option<Arc<Vec<u8>>>,
 }
 
 struct PageTex {
     tex: egui::TextureHandle,
+    lines: Vec<model::BodyLine>,
     key: TexKey,
 }
 
@@ -161,11 +178,15 @@ pub struct EditorApp {
     selection: Option<(usize, usize)>,
     /// Text box being typed into, edited in place on the page.
     editing_text: Option<(usize, usize)>,
+    /// Typed text of the note being edited in place.
+    editing_body: Option<body_text::BodyEdit>,
+    /// Text changed in the side panel may not fit on its page any more.
+    unsettled_text: bool,
     current_page: usize,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
-    /// Snapshot taken when a text edit started (pushed on first change).
-    text_edit_snapshot: Option<Snapshot>,
+    /// The current text edit already has its undo step.
+    text_undo_saved: bool,
     // Drawing state
     drawing: Option<(usize, Vec<[f32; 2]>)>,
     dragging: Option<(usize, usize, Pos2)>,
@@ -189,6 +210,9 @@ pub struct EditorApp {
     show_about: bool,
     show_pages: bool,
     show_body: bool,
+    show_recordings: bool,
+    audio: recordings::Audio,
+    ctx: egui::Context,
     tool_popup: bool,
     /// Screen rectangle of the selected element, for the floating action bar.
     selection_anchor: Option<Rect>,
@@ -375,6 +399,8 @@ impl EditorApp {
             .and_then(|s| eframe::get_value(s, "settings"))
             .unwrap_or_default();
         theme::apply(&cc.egui_ctx, settings.dark);
+        apply_language(settings.language);
+        body_text::add_fonts(&cc.egui_ctx);
         let mut app = Self {
             note: Note::new(),
             path: None,
@@ -387,10 +413,12 @@ impl EditorApp {
             preview: false,
             selection: None,
             editing_text: None,
+            editing_body: None,
+            unsettled_text: false,
             current_page: 0,
             undo: Vec::new(),
             redo: Vec::new(),
-            text_edit_snapshot: None,
+            text_undo_saved: false,
             drawing: None,
             dragging: None,
             erasing: false,
@@ -410,12 +438,16 @@ impl EditorApp {
             show_about: false,
             show_pages: false,
             show_body: false,
+            show_recordings: false,
+            audio: recordings::Audio::default(),
+            ctx: cc.egui_ctx.clone(),
             tool_popup: false,
             selection_anchor: None,
             pending: None,
             scroll_to_page: None,
             focus_text: false,
         };
+        app.report_recovered();
         if let Some(p) = open {
             app.open_path(p);
         }
@@ -429,6 +461,7 @@ impl EditorApp {
             pages: self.note.pages.clone(),
             title: self.note.title.clone(),
             body: self.note.body.clone(),
+            text: self.note.stored_text().cloned(),
         }
     }
 
@@ -457,9 +490,11 @@ impl EditorApp {
         self.note.pages = s.pages;
         self.note.title = s.title;
         self.note.body = s.body;
+        self.note.text_bytes = s.text;
         self.selection = None;
         self.editing_text = None;
-        self.text_edit_snapshot = None;
+        self.editing_body = None;
+        self.text_undo_saved = false;
         self.erase_masks.clear();
         for id in changed {
             self.bump_page(&id);
@@ -508,7 +543,9 @@ impl EditorApp {
         self.redo.clear();
         self.selection = None;
         self.editing_text = None;
-        self.text_edit_snapshot = None;
+        self.editing_body = None;
+        self.unsettled_text = false;
+        self.text_undo_saved = false;
         self.current_page = 0;
         self.fit_pending = true;
         self.textures.clear();
@@ -518,17 +555,21 @@ impl EditorApp {
         self.erase_masks.clear();
         self.text_version += 1;
         self.scroll_to_page = Some(0);
+        self.follow_document();
     }
 
     fn open_path(&mut self, path: PathBuf) {
         match model::open(&path) {
             Ok(note) => {
-                self.status = format!(
-                    "{} açıldı ({} sayfa)",
-                    path.file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    note.pages.len()
+                self.status = fill(
+                    tr().opened_status,
+                    &[
+                        &path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        &note.pages.len(),
+                    ],
                 );
                 self.show_info = !note.warnings.is_empty();
                 self.settings.last_dir = path.parent().map(PathBuf::from);
@@ -557,13 +598,13 @@ impl EditorApp {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| {
                 if self.note.title.trim().is_empty() {
-                    "Not".into()
+                    tr().default_file_name.into()
                 } else {
                     self.note.title.trim().into()
                 }
             });
         if self.opened_not_saved {
-            format!("{stem} (düzenlendi).sdocx")
+            format!("{stem}{}.sdocx", tr().edited_suffix)
         } else {
             format!("{stem}.sdocx")
         }
@@ -572,6 +613,8 @@ impl EditorApp {
     /// Returns true when the note was saved.
     fn save(&mut self, save_as: bool) -> bool {
         self.finish_text_edit();
+        self.settle_drawer_text();
+        self.finish_rename(true);
         let target = match (&self.path, save_as || self.opened_not_saved) {
             (Some(p), false) => Some(p.clone()),
             _ => {
@@ -598,7 +641,7 @@ impl EditorApp {
         let Some(target) = target else { return false };
         if self.opened_not_saved && self.path.as_ref() == Some(&target) {
             // First overwrite of a file opened from disk: keep a backup copy.
-            let backup = target.with_extension("sdocx.yedek");
+            let backup = target.with_extension(tr().backup_extension);
             if !backup.exists() {
                 let _ = std::fs::copy(&target, &backup);
             }
@@ -619,25 +662,24 @@ impl EditorApp {
                         self.scroll_to_page = None;
                         self.fit_pending = false;
                     }
-                    Err(e) => self
-                        .errors
-                        .push(format!("Kaydedilen dosya yeniden açılamadı: {e}")),
+                    Err(e) => self.errors.push(fill(tr().reopen_failed, &[&e])),
                 }
+                self.forget_recording_files();
                 self.opened_not_saved = false;
                 self.modified = false;
                 self.settings.last_dir = target.parent().map(PathBuf::from);
                 let _ = report.pages_copied;
-                self.status = format!(
-                    "Kaydedildi: {}",
-                    target
+                self.status = fill(
+                    tr().saved_status,
+                    &[&target
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default()
+                        .unwrap_or_default()],
                 );
                 if report.pages_rebuilt + report.pages_new > 0 {
-                    self.status.push_str(&format!(
-                        " · {} sayfa güncellendi",
-                        report.pages_rebuilt + report.pages_new
+                    self.status.push_str(&fill(
+                        tr().pages_updated,
+                        &[&(report.pages_rebuilt + report.pages_new)],
                     ));
                 }
                 for n in report.notes {
@@ -647,17 +689,18 @@ impl EditorApp {
                 true
             }
             Err(e) => {
-                self.errors.push(format!("Kaydedilemedi: {e}"));
+                self.errors.push(fill(tr().save_failed, &[&e]));
                 false
             }
         }
     }
 
     fn export_pdf(&mut self) {
-        let name = self
-            .suggested_name()
-            .replace(".sdocx", ".pdf")
-            .replace(" (düzenlendi)", "");
+        let mut name = self.suggested_name().replace(".sdocx", ".pdf");
+        // The note may have been saved while another language was selected.
+        for lang in Lang::ALL {
+            name = name.replace(lang.strings().edited_suffix, "");
+        }
         let mut d = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
             .set_file_name(name);
@@ -673,13 +716,13 @@ impl EditorApp {
         match model::export_pdf(&self.note)
             .and_then(|b| std::fs::write(&target, b).map_err(Into::into))
         {
-            Ok(()) => self.status = format!("PDF kaydedildi: {}", target.display()),
-            Err(e) => self.errors.push(format!("PDF oluşturulamadı: {e}")),
+            Ok(()) => self.status = fill(tr().pdf_saved, &[&target.display()]),
+            Err(e) => self.errors.push(fill(tr().pdf_failed, &[&e])),
         }
     }
 
     fn insert_image(&mut self) {
-        let mut d = rfd::FileDialog::new().add_filter("Resim", IMAGE_EXTS);
+        let mut d = rfd::FileDialog::new().add_filter(tr().image_filter, IMAGE_EXTS);
         if let Some(dir) = &self.settings.last_dir {
             d = d.set_directory(dir);
         }
@@ -694,14 +737,14 @@ impl EditorApp {
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(e) => {
-                self.errors.push(format!("Resim okunamadı: {e}"));
+                self.errors.push(fill(tr().image_read_failed, &[&e]));
                 return;
             }
         };
         let (w, h) = match image::load_from_memory(&data) {
             Ok(img) => (img.width() as f32, img.height() as f32),
             Err(e) => {
-                self.errors.push(format!("Resim çözülemedi: {e}"));
+                self.errors.push(fill(tr().image_decode_failed, &[&e]));
                 return;
             }
         };
@@ -723,7 +766,7 @@ impl EditorApp {
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "resim.png".into());
+            .unwrap_or_else(|| tr().default_image_name.into());
         self.note.pages[pi]
             .elements
             .push(Element::Image(model::Image {
@@ -737,7 +780,7 @@ impl EditorApp {
         self.tool = Tool::Select;
         self.current_page = pi;
         self.page_changed(pi);
-        self.status = "Resim eklendi".into();
+        self.status = tr().image_added.into();
     }
 
     fn add_page(&mut self) {
@@ -767,7 +810,7 @@ impl EditorApp {
 
     fn delete_selection(&mut self) {
         self.editing_text = None;
-        self.text_edit_snapshot = None;
+        self.text_undo_saved = false;
         if let Some((p, i)) = self.selection.take()
             && p < self.note.pages.len()
             && i < self.note.pages[p].elements.len()
@@ -779,6 +822,12 @@ impl EditorApp {
     }
 
     fn request_action(&mut self, action: Pending) {
+        if self.recording_active() {
+            self.errors.push(tr().finish_recording_first.into());
+            self.show_recordings = true;
+            self.show_body = false;
+            return;
+        }
         if self.modified {
             self.pending = Some(action);
         } else {
@@ -791,7 +840,7 @@ impl EditorApp {
             Pending::New => {
                 self.reset_document(Note::new(), None);
                 self.opened_not_saved = false;
-                self.status = "Yeni not".into();
+                self.status = tr().new_note.into();
             }
             Pending::Open(Some(p)) => self.open_path(p),
             Pending::Open(None) => self.open_dialog(),
@@ -807,6 +856,11 @@ impl EditorApp {
             text_version: self.text_version,
             mode_full: self.preview,
             inverted: self.dark_pages(),
+            without_text: !self.preview
+                && self
+                    .editing_body
+                    .as_ref()
+                    .is_some_and(|e| self.note.pages.get(e.page).is_some_and(|p| p.id == page.id)),
             scale_q,
         }
     }
@@ -814,7 +868,12 @@ impl EditorApp {
     fn poll_worker(&mut self, ctx: &egui::Context) {
         while let Ok(out) = self.worker.rx.try_recv() {
             match out {
-                Output::Page { id, key, image } => {
+                Output::Page {
+                    id,
+                    key,
+                    image,
+                    lines,
+                } => {
                     let color = egui::ColorImage::from_rgba_unmultiplied(
                         [image.width as usize, image.height as usize],
                         &image.pixels,
@@ -828,10 +887,10 @@ impl EditorApp {
                         }
                     }
                     if key.scale_q == 0 {
-                        self.thumbs.insert(id, PageTex { tex, key });
+                        self.thumbs.insert(id, PageTex { tex, lines, key });
                         continue;
                     }
-                    self.textures.insert(id, PageTex { tex, key });
+                    self.textures.insert(id, PageTex { tex, lines, key });
                 }
                 Output::Error(e) => {
                     if !self.errors.contains(&e) {
@@ -906,6 +965,7 @@ impl EditorApp {
                     mode_full: false,
                     inverted: self.dark_pages(),
                     text_version: 0,
+                    without_text: false,
                     ..self.tex_key(page, 0)
                 };
                 self.thumbs
@@ -949,10 +1009,11 @@ impl EditorApp {
 
     /// Ends in-place text editing; an empty new text box is dropped.
     fn finish_text_edit(&mut self) {
+        self.finish_body_edit();
         let Some((pi, ei)) = self.editing_text.take() else {
             return;
         };
-        self.text_edit_snapshot = None;
+        self.text_undo_saved = false;
         let empty = matches!(
             self.note.pages.get(pi).and_then(|p| p.elements.get(ei)),
             Some(Element::Text(t)) if t.text.trim().is_empty() && t.raw.is_none()
@@ -970,7 +1031,7 @@ impl EditorApp {
         self.finish_text_edit();
         self.selection = Some((pi, ei));
         self.editing_text = Some((pi, ei));
-        self.text_edit_snapshot = None;
+        self.text_undo_saved = false;
         self.focus_text = true;
     }
 
@@ -1000,10 +1061,7 @@ impl EditorApp {
             .retain(|e| !matches!(e, Element::Stroke(_)));
         self.selection = None;
         self.page_changed(pi);
-        self.status = format!(
-            "Sayfa {} temizlendi (Ctrl+Z ile geri alabilirsiniz)",
-            pi + 1
-        );
+        self.status = fill(tr().page_cleared, &[&(pi + 1)]);
     }
 
     // ---------- UI ----------
@@ -1033,7 +1091,7 @@ impl EditorApp {
             self.request_action(Pending::New);
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.editing_text.is_some() {
+            if self.editing_text.is_some() || self.editing_body.is_some() {
                 self.finish_text_edit();
             } else {
                 self.selection = None;
@@ -1088,61 +1146,70 @@ impl EditorApp {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.add_space(4.0);
-                if icon_button(ui, &pal, Icon::Pages, self.show_pages, "Sayfalar", None).clicked() {
+                if icon_button(ui, &pal, Icon::Pages, self.show_pages, tr().pages, None).clicked() {
                     self.show_pages = !self.show_pages;
                 }
                 ui.add_space(4.0);
-                let before = self.snapshot_if_needed();
-                let title_w = (ui.available_width() - 330.0).clamp(120.0, 520.0);
-                let r = ui.add(
+                let old = (self.note.title.clone(), self.note.body.clone());
+                let title_w = (ui.available_width() - 370.0).clamp(120.0, 520.0);
+                let locked = self.note.text_locked();
+                let r = ui.add_enabled(
+                    !locked,
                     egui::TextEdit::singleline(&mut self.note.title)
-                        .hint_text("Başlık")
+                        .hint_text(tr().title_hint)
                         .font(FontId::proportional(20.0))
                         .frame(Frame::NONE)
                         .desired_width(title_w),
                 );
+                let r = r.on_disabled_hover_text(tr().text_locked);
                 if r.changed() {
-                    if let Some(s) = before {
-                        self.push_undo_snapshot(s);
-                    }
-                    self.text_version += 1;
-                    self.modified = true;
+                    self.text_edited(old, None);
                 }
                 if r.lost_focus() {
-                    self.text_edit_snapshot = None;
+                    self.text_undo_saved = false;
                 }
                 if self.modified {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 3.5, pal.accent);
-                    ui.label(egui::RichText::new("Kaydedilmedi").small().color(pal.weak));
+                    ui.label(egui::RichText::new(tr().unsaved).small().color(pal.weak));
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
-                    let more = icon_button(ui, &pal, Icon::More, false, "Menü", None);
+                    let more = icon_button(ui, &pal, Icon::More, false, tr().menu, None);
                     egui::Popup::menu(&more)
                         .gap(6.0)
                         .show(|ui| self.main_menu(ui));
-                    if icon_button(ui, &pal, Icon::Save, false, "Kaydet (Ctrl+S)", None).clicked() {
+                    if icon_button(ui, &pal, Icon::Save, false, tr().save_tip, None).clicked() {
                         self.save(false);
                     }
-                    if icon_button(ui, &pal, Icon::Notes, self.show_body, "Not metni", None)
+                    if icon_button(ui, &pal, Icon::Notes, self.show_body, tr().note_text, None)
                         .clicked()
                     {
                         self.show_body = !self.show_body;
+                        self.show_recordings = false;
+                    }
+                    if icon_button(
+                        ui,
+                        &pal,
+                        Icon::Mic,
+                        self.show_recordings,
+                        tr().recordings,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.show_recordings = !self.show_recordings;
+                        self.show_body = false;
                     }
                     vsep(ui, &pal);
                     ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
-                        if icon_button(ui, &pal, Icon::Redo, false, "Yinele (Ctrl+Y)", None)
-                            .clicked()
-                        {
+                        if icon_button(ui, &pal, Icon::Redo, false, tr().redo_tip, None).clicked() {
                             self.redo();
                         }
                     });
                     ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                        if icon_button(ui, &pal, Icon::Undo, false, "Geri al (Ctrl+Z)", None)
-                            .clicked()
-                        {
+                        if icon_button(ui, &pal, Icon::Undo, false, tr().undo_tip, None).clicked() {
                             self.undo();
                         }
                     });
@@ -1156,32 +1223,35 @@ impl EditorApp {
 
     fn main_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(260.0);
-        if menu_item(ui, "Yeni not", "Ctrl+N").clicked() {
+        if menu_item(ui, tr().new_note, "Ctrl+N").clicked() {
             self.request_action(Pending::New);
         }
-        if menu_item(ui, "Aç…", "Ctrl+O").clicked() {
+        if menu_item(ui, tr().open_menu, "Ctrl+O").clicked() {
             self.request_action(Pending::Open(None));
         }
         ui.separator();
-        if menu_item(ui, "Kaydet", "Ctrl+S").clicked() {
+        if menu_item(ui, tr().save, "Ctrl+S").clicked() {
             self.save(false);
         }
-        if menu_item(ui, "Farklı kaydet…", "Ctrl+Shift+S").clicked() {
+        if menu_item(ui, tr().save_as, "Ctrl+Shift+S").clicked() {
             self.save(true);
         }
-        if menu_item(ui, "PDF olarak dışa aktar…", "").clicked() {
+        if menu_item(ui, tr().export_pdf, "").clicked() {
             self.export_pdf();
         }
         ui.separator();
-        if menu_item(ui, "Resim ekle…", "").clicked() {
+        if menu_item(ui, tr().insert_image_menu, "").clicked() {
             self.insert_image();
         }
-        if menu_item(ui, "Bu sayfadan sonra sayfa ekle", "").clicked() {
+        if menu_item(ui, tr().add_audio, "").clicked() {
+            self.add_audio_dialog();
+        }
+        if menu_item(ui, tr().add_page_after_current, "").clicked() {
             self.add_page();
         }
         if ui
             .add_enabled_ui(self.note.pages.len() > 1, |ui| {
-                menu_item(ui, "Bu sayfayı sil", "")
+                menu_item(ui, tr().delete_this_page, "")
             })
             .inner
             .clicked()
@@ -1190,32 +1260,43 @@ impl EditorApp {
         }
         ui.separator();
         let mut preview = self.preview;
-        if ui
-            .checkbox(&mut preview, "Kaydedilecek hâliyle önizle")
-            .clicked()
-        {
+        if ui.checkbox(&mut preview, tr().preview_as_saved).clicked() {
             self.finish_text_edit();
             self.preview = preview;
         }
         let mut dark = self.settings.dark;
-        if ui.checkbox(&mut dark, "Koyu tema").clicked() {
+        if ui.checkbox(&mut dark, tr().dark_theme).clicked() {
             self.settings.dark = dark;
             theme::apply(ui.ctx(), dark);
         }
         ui.add_enabled_ui(self.settings.dark, |ui| {
-            ui.checkbox(&mut self.settings.dark_pages, "Sayfaları da koyu göster");
+            ui.checkbox(&mut self.settings.dark_pages, tr().dark_pages);
         });
+        self.language_menu(ui);
         ui.separator();
-        if menu_item(ui, "Bu not hakkında", "").clicked() {
+        if menu_item(ui, tr().about_note, "").clicked() {
             self.show_info = true;
         }
-        if menu_item(ui, "Hakkında ve sınırlamalar", "").clicked() {
+        if menu_item(ui, tr().about_and_limits, "").clicked() {
             self.show_about = true;
         }
         ui.separator();
-        if menu_item(ui, "Çıkış", "").clicked() {
+        if menu_item(ui, tr().quit, "").clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn language_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(tr().language_menu, |ui| {
+            let before = self.settings.language;
+            ui.radio_value(&mut self.settings.language, None, tr().language_system);
+            for lang in Lang::ALL {
+                ui.radio_value(&mut self.settings.language, Some(lang), lang.name());
+            }
+            if self.settings.language != before {
+                apply_language(self.settings.language);
+            }
+        });
     }
 
     /// Centred tool row with quick colours, like a tablet note app.
@@ -1233,17 +1314,17 @@ impl EditorApp {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_enabled_ui(!self.preview, |ui| {
                     let tools = [
-                        (Tool::Select, Icon::Select, "Seç ve taşı (V)", None),
+                        (Tool::Select, Icon::Select, tr().select_tip, None),
                         (
                             Tool::Pen,
                             Icon::Pen,
-                            "Kalem (P) · ayarlar için tekrar tıklayın",
+                            tr().pen_tip,
                             Some(c32(self.settings.pen_color)),
                         ),
                         (
                             Tool::Highlighter,
                             Icon::Highlighter,
-                            "Vurgulayıcı (H) · ayarlar için tekrar tıklayın",
+                            tr().highlighter_tip,
                             Some(c32([
                                 self.settings.highlighter_color[0],
                                 self.settings.highlighter_color[1],
@@ -1251,13 +1332,8 @@ impl EditorApp {
                                 255,
                             ])),
                         ),
-                        (
-                            Tool::Eraser,
-                            Icon::Eraser,
-                            "Silgi (E) · ayarlar için tekrar tıklayın",
-                            None,
-                        ),
-                        (Tool::Text, Icon::Text, "Yazı (T)", None),
+                        (Tool::Eraser, Icon::Eraser, tr().eraser_tip, None),
+                        (Tool::Text, Icon::Text, tr().text_tip, None),
                     ];
                     let mut active_resp = None;
                     for (t, icon, tip, tint) in tools {
@@ -1273,7 +1349,8 @@ impl EditorApp {
                             active_resp = Some(resp);
                         }
                     }
-                    if icon_button(ui, &pal, Icon::Image, false, "Resim ekle", None).clicked() {
+                    if icon_button(ui, &pal, Icon::Image, false, tr().insert_image, None).clicked()
+                    {
                         self.insert_image();
                     }
                     if quick {
@@ -1304,7 +1381,7 @@ impl EditorApp {
                             &pal,
                             Icon::Palette,
                             false,
-                            "Tüm renkler",
+                            tr().all_colors,
                             None,
                             34.0,
                         );
@@ -1396,7 +1473,7 @@ impl EditorApp {
                 let v = c.to_srgba_unmultiplied();
                 self.pick_color([v[0], v[1], v[2], alpha], true);
             }
-            ui.label(egui::RichText::new("Özel renk").color(pal.weak));
+            ui.label(egui::RichText::new(tr().custom_color).color(pal.weak));
         });
     }
 
@@ -1435,7 +1512,7 @@ impl EditorApp {
         match self.tool {
             Tool::Pen | Tool::Highlighter => {
                 let hl = self.tool == Tool::Highlighter;
-                title(ui, if hl { "Vurgulayıcı" } else { "Kalem" });
+                title(ui, if hl { tr().highlighter } else { tr().pen });
                 // Preview of the current pen.
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(236.0, 44.0), Sense::hover());
                 ui.painter()
@@ -1457,7 +1534,7 @@ impl EditorApp {
                         from_argb(color),
                     ),
                 );
-                section(ui, "Kalınlık");
+                section(ui, tr().thickness);
                 let shown = from_argb(color | 0xFF00_0000);
                 if hl {
                     Self::size_row(
@@ -1471,7 +1548,7 @@ impl EditorApp {
                         egui::Slider::new(&mut self.settings.highlighter_width, 6.0..=120.0)
                             .show_value(false),
                     );
-                    section(ui, "Saydamlık");
+                    section(ui, tr().opacity);
                     let mut a = self.settings.highlighter_color[3] as f32;
                     if ui
                         .add(egui::Slider::new(&mut a, 30.0..=200.0).show_value(false))
@@ -1487,7 +1564,7 @@ impl EditorApp {
                             .show_value(false),
                     );
                 }
-                section(ui, "Renk");
+                section(ui, tr().color);
                 let current = if hl {
                     self.settings.highlighter_color
                 } else {
@@ -1496,14 +1573,14 @@ impl EditorApp {
                 self.color_grid(ui, &pal, current, hl);
             }
             Tool::Eraser => {
-                title(ui, "Silgi");
-                section(ui, "Boyut");
+                title(ui, tr().eraser);
+                section(ui, tr().size);
                 ui.add(
                     egui::Slider::new(&mut self.settings.eraser_radius, 4.0..=80.0)
                         .show_value(false),
                 );
                 ui.label(
-                    egui::RichText::new("Dokunduğu çizgiyi bütün olarak siler.")
+                    egui::RichText::new(tr().eraser_help)
                         .small()
                         .color(pal.weak),
                 );
@@ -1511,7 +1588,7 @@ impl EditorApp {
                 if ui
                     .add(
                         egui::Button::new(
-                            egui::RichText::new("Bu sayfadaki tüm çizimleri sil").color(pal.danger),
+                            egui::RichText::new(tr().clear_drawings).color(pal.danger),
                         )
                         .min_size(Vec2::new(236.0, 32.0)),
                     )
@@ -1521,18 +1598,16 @@ impl EditorApp {
                 }
             }
             Tool::Text => {
-                title(ui, "Yazı");
-                section(ui, "Yazı boyutu");
+                title(ui, tr().text);
+                section(ui, tr().text_size);
                 ui.add(egui::Slider::new(&mut self.settings.text_size, 4.0..=40.0).suffix(" pt"));
-                section(ui, "Renk");
+                section(ui, tr().color);
                 let current = self.settings.text_color;
                 self.color_grid(ui, &pal, current, false);
             }
             Tool::Select => {
-                title(ui, "Seç");
-                ui.label(
-                    "Bir öğeye dokunup sürükleyin. Yazı kutusunu düzenlemek için çift tıklayın.",
-                );
+                title(ui, tr().select);
+                ui.label(tr().select_help);
             }
         }
     }
@@ -1557,10 +1632,10 @@ impl EditorApp {
         let pal = self.pal();
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Sayfalar").strong());
+            ui.label(egui::RichText::new(tr().pages).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!self.preview, |ui| {
-                    if icon_button_sized(ui, &pal, Icon::Plus, false, "Sayfa ekle", None, 30.0)
+                    if icon_button_sized(ui, &pal, Icon::Plus, false, tr().add_page, None, 30.0)
                         .clicked()
                     {
                         self.add_page();
@@ -1632,13 +1707,13 @@ impl EditorApp {
                         action = Some((pi, 0));
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Sonrasına boş sayfa ekle").clicked() {
+                        if ui.button(tr().add_blank_after).clicked() {
                             action = Some((pi, 1));
                         }
                         if ui
                             .add_enabled(
                                 self.note.pages.len() > 1,
-                                egui::Button::new("Sayfayı sil"),
+                                egui::Button::new(tr().delete_page),
                             )
                             .clicked()
                         {
@@ -1663,37 +1738,42 @@ impl EditorApp {
         let pal = self.pal();
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Not metni").strong());
+            ui.label(egui::RichText::new(tr().note_text).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button_sized(ui, &pal, Icon::Close, false, "Kapat", None, 28.0).clicked() {
+                if icon_button_sized(ui, &pal, Icon::Close, false, tr().close, None, 28.0).clicked()
+                {
                     self.show_body = false;
                 }
             });
         });
         ui.label(
-            egui::RichText::new("Notun klavyeyle yazılan metni (el yazısından ayrı).")
+            egui::RichText::new(tr().note_text_help)
                 .small()
                 .color(pal.weak),
         );
-        if self.note.source.is_some() && self.note.text_changed() {
+        if self.note.text_locked() {
             ui.label(
-                egui::RichText::new(
-                    "Metin değişti: kaydederken kalın, renk gibi biçimler sadeleşir.",
-                )
-                .small()
-                .color(pal.danger),
+                egui::RichText::new(tr().text_locked)
+                    .small()
+                    .color(pal.danger),
+            );
+        }
+        if self.note.text_simplifies() && self.note.text_changed() {
+            ui.label(
+                egui::RichText::new(tr().note_text_changed)
+                    .small()
+                    .color(pal.danger),
             );
         }
         ui.add_space(4.0);
-        let before = self.snapshot_if_needed();
-        let r = egui::ScrollArea::vertical()
+        let old = (self.note.title.clone(), self.note.body.clone());
+        let out = egui::ScrollArea::vertical()
             .id_salt("body")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_enabled(
-                    !self.preview,
+                ui.add_enabled_ui(!self.preview && !self.note.text_locked(), |ui| {
                     egui::TextEdit::multiline(&mut self.note.body)
-                        .hint_text("Metin yazın…")
+                        .hint_text(tr().type_text_hint)
                         .desired_width(f32::INFINITY)
                         .desired_rows(24)
                         .frame(
@@ -1701,29 +1781,23 @@ impl EditorApp {
                                 .fill(pal.surface_alt)
                                 .corner_radius(CornerRadius::same(10))
                                 .inner_margin(Margin::same(10)),
-                        ),
-                )
+                        )
+                        .show(ui)
+                })
+                .inner
             })
             .inner;
-        if r.changed() {
-            if let Some(s) = before {
-                self.push_undo_snapshot(s);
-            }
-            self.text_version += 1;
-            self.modified = true;
+        if out.response.gained_focus() {
+            self.finish_text_edit();
         }
-        if r.lost_focus() {
-            self.text_edit_snapshot = None;
+        if out.response.changed() {
+            let cursor = out.cursor_range.map(|r| usize::from(r.primary.index));
+            self.unsettled_text |= self.text_edited(old, cursor);
         }
-    }
-
-    /// Takes a snapshot at the start of a text edit, for a single undo step per edit.
-    fn snapshot_if_needed(&mut self) -> Option<Snapshot> {
-        if self.text_edit_snapshot.is_none() {
-            self.text_edit_snapshot = Some(self.snapshot());
-            return self.text_edit_snapshot.clone();
+        if out.response.lost_focus() {
+            self.text_undo_saved = false;
+            self.settle_drawer_text();
         }
-        None
     }
 
     fn page_offsets(&self) -> Vec<f32> {
@@ -1808,6 +1882,7 @@ impl EditorApp {
                     mid >= top && mid < bottom
                 }) && !response.is_pointer_button_down_on()
                     && self.editing_text.is_none()
+                    && self.editing_body.is_none()
                     && ctx.input(|i| i.smooth_scroll_delta.y != 0.0)
                 {
                     self.current_page = pi;
@@ -1862,7 +1937,7 @@ impl EditorApp {
                     painter.text(
                         prect.center_top() + Vec2::new(0.0, 40.0f32.min(prect.height() / 2.0)),
                         Align2::CENTER_CENTER,
-                        "Yükleniyor…",
+                        tr().loading,
                         FontId::proportional(13.0),
                         Color32::from_gray(160),
                     );
@@ -1876,8 +1951,9 @@ impl EditorApp {
                             continue;
                         }
                         let el = self.note.pages[pi].elements[ei].clone();
-                        if el.raw().is_some() {
-                            continue; // drawn by the renderer
+                        // Recordings are always drawn here, never by the renderer.
+                        if el.raw().is_some() && !matches!(el, Element::Voice(_)) {
+                            continue;
                         }
                         self.paint_element(&ctx, &painter, &el, &|x, y| to_screen(pi, x, y), zoom);
                     }
@@ -1925,6 +2001,7 @@ impl EditorApp {
                 }
                 // In-place text editing.
                 self.text_editor(ui, &to_screen, zoom, &pal);
+                self.body_editor(ui, &to_screen, zoom, &pal);
             }
 
             // Page numbers.
@@ -1975,7 +2052,7 @@ impl EditorApp {
                     painter.text(
                         br.center() + Vec2::new(10.0, 0.0),
                         Align2::CENTER_CENTER,
-                        "Sayfa ekle",
+                        tr().add_page,
                         FontId::proportional(14.5),
                         pal.text,
                     );
@@ -2022,7 +2099,11 @@ impl EditorApp {
                 _ if self.preview || over_button => None,
                 Tool::Pen | Tool::Highlighter | Tool::Eraser => Some(egui::CursorIcon::Crosshair),
                 Tool::Text => Some(egui::CursorIcon::Text),
-                Tool::Select => None,
+                Tool::Select => response
+                    .hover_pos()
+                    .and_then(&from_screen)
+                    .filter(|&(pi, p)| self.hit_test(pi, p).is_none() && self.on_body_text(pi, p))
+                    .map(|_| egui::CursorIcon::Text),
             };
             if let Some(c) = cursor
                 && response.hovered()
@@ -2082,18 +2163,17 @@ impl EditorApp {
             EStroke::new(1.5, pal.accent),
             StrokeKind::Outside,
         );
-        let size = (t.font_size * self.note.density * zoom).max(4.0);
+        let size = (self.note.text_size(t.font_size) * zoom).max(4.0);
         let color = ink(inv, from_argb(t.color | 0xFF00_0000));
         let pad = Vec2::new(8.0 * zoom, 4.0 * zoom);
         let mut text = t.text.clone();
-        let before = self.snapshot_if_needed();
         let mut child = ui.new_child(UiBuilder::new().max_rect(r.shrink2(pad)));
         let out = egui::TextEdit::multiline(&mut text)
             .id(Id::NULL.with(("edit-text", pi, ei)))
             .frame(Frame::NONE)
             .font(FontId::proportional(size))
             .text_color(color)
-            .hint_text("Yazın…")
+            .hint_text(tr().type_hint)
             .desired_width(r.width() - pad.x * 2.0)
             .desired_rows(1)
             .show(&mut child);
@@ -2101,8 +2181,8 @@ impl EditorApp {
             out.response.request_focus();
         }
         if out.response.changed() {
-            if let Some(s) = before {
-                self.push_undo_snapshot(s);
+            if !std::mem::replace(&mut self.text_undo_saved, true) {
+                self.push_undo();
             }
             let need = (out.galley.size().y + pad.y * 2.0 + 4.0) / zoom;
             if let Some(Element::Text(t)) = self.note.pages[pi].elements.get_mut(ei) {
@@ -2152,20 +2232,21 @@ impl EditorApp {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         match &el {
                             Element::Text(t) => {
-                                if ui.button("Düzenle").clicked() {
+                                if ui.button(tr().edit).clicked() {
                                     self.start_text_edit(pi, ei);
                                 }
                                 let k = self.text_scale(pi);
-                                if ui.button("A−").on_hover_text("Küçült").clicked() {
+                                if ui.button("A−").on_hover_text(tr().smaller).clicked() {
                                     self.edit_text_props(pi, ei, Some(-k), None);
                                 }
                                 ui.label(format!("{:.0}", t.font_size / k));
-                                if ui.button("A+").on_hover_text("Büyüt").clicked() {
+                                if ui.button("A+").on_hover_text(tr().larger).clicked() {
                                     self.edit_text_props(pi, ei, Some(k), None);
                                 }
                                 vsep(ui, &pal);
                                 for c in self.settings.pen_recent.clone() {
-                                    if swatch(ui, &pal, c32(c), argb(c) == t.color, 26.0).clicked() {
+                                    if swatch(ui, &pal, c32(c), argb(c) == t.color, 26.0).clicked()
+                                    {
                                         self.edit_text_props(pi, ei, None, Some(argb(c)));
                                     }
                                 }
@@ -2178,7 +2259,8 @@ impl EditorApp {
                                         if let Some(Element::Stroke(s)) =
                                             self.note.pages[pi].elements.get_mut(ei)
                                         {
-                                            s.color = (s.color & 0xFF00_0000) | (argb(c) & 0xFFFFFF);
+                                            s.color =
+                                                (s.color & 0xFF00_0000) | (argb(c) & 0xFFFFFF);
                                             s.raw = None;
                                         }
                                         self.page_changed(pi);
@@ -2186,7 +2268,7 @@ impl EditorApp {
                                 }
                             }
                             Element::Image(_) => {
-                                for (label, f) in [("Küçült", 0.8f32), ("Büyüt", 1.25)] {
+                                for (label, f) in [(tr().smaller, 0.8f32), (tr().larger, 1.25)] {
                                     if ui.button(label).clicked() {
                                         self.push_undo();
                                         if let Some(Element::Image(img)) =
@@ -2205,19 +2287,38 @@ impl EditorApp {
                                     }
                                 }
                             }
+                            Element::Voice(v) => {
+                                let label = if self.voice_playing(v) {
+                                    tr().pause
+                                } else {
+                                    tr().play
+                                };
+                                if ui.button(label).clicked() {
+                                    self.toggle_play(&v.data, v.duration);
+                                }
+                                if ui.button(tr().rename).clicked() {
+                                    self.start_rename_at(pi, ei);
+                                }
+                            }
                             Element::Opaque(o) => {
                                 ui.label(
-                                    egui::RichText::new(format!("Korunan öğe ({})", o.kind))
+                                    egui::RichText::new(fill(tr().kept_item, &[&o.kind]))
                                         .color(pal.weak),
                                 )
-                                .on_hover_text(
-                                    "Bu öğe olduğu gibi korunur. Silebilirsiniz ama taşıyamaz veya değiştiremezsiniz.",
-                                );
+                                .on_hover_text(tr().kept_item_help);
                             }
                         }
                         vsep(ui, &pal);
-                        if icon_button_sized(ui, &pal, Icon::Trash, false, "Sil (Del)", None, 32.0)
-                            .clicked()
+                        if icon_button_sized(
+                            ui,
+                            &pal,
+                            Icon::Trash,
+                            false,
+                            tr().delete_tip,
+                            None,
+                            32.0,
+                        )
+                        .clicked()
                         {
                             self.delete_selection();
                         }
@@ -2258,10 +2359,9 @@ impl EditorApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Sayfa {} / {}",
-                                self.current_page + 1,
-                                self.note.pages.len()
+                            egui::RichText::new(fill(
+                                tr().page_of,
+                                &[&(self.current_page + 1), &self.note.pages.len()],
                             ))
                             .color(pal.weak),
                         );
@@ -2271,7 +2371,7 @@ impl EditorApp {
                             &pal,
                             Icon::Minus,
                             false,
-                            "Uzaklaştır (Ctrl −)",
+                            tr().zoom_out_tip,
                             None,
                             30.0,
                         )
@@ -2281,14 +2381,17 @@ impl EditorApp {
                         }
                         ui.add_sized(
                             Vec2::new(44.0, 30.0),
-                            egui::Label::new(format!("%{:.0}", self.zoom * 100.0)),
+                            egui::Label::new(fill(
+                                tr().percent,
+                                &[&format!("{:.0}", self.zoom * 100.0)],
+                            )),
                         );
                         if icon_button_sized(
                             ui,
                             &pal,
                             Icon::Plus,
                             false,
-                            "Yakınlaştır (Ctrl +)",
+                            tr().zoom_in_tip,
                             None,
                             30.0,
                         )
@@ -2296,16 +2399,8 @@ impl EditorApp {
                         {
                             self.zoom = (self.zoom * 1.2).min(4.0);
                         }
-                        if icon_button_sized(
-                            ui,
-                            &pal,
-                            Icon::Fit,
-                            false,
-                            "Sayfa genişliğine sığdır (Ctrl 0)",
-                            None,
-                            30.0,
-                        )
-                        .clicked()
+                        if icon_button_sized(ui, &pal, Icon::Fit, false, tr().fit_tip, None, 30.0)
+                            .clicked()
                         {
                             self.fit_pending = true;
                         }
@@ -2383,7 +2478,7 @@ impl EditorApp {
                         StrokeKind::Inside,
                     );
                 }
-                let size = (t.font_size * self.note.density * zoom).max(1.0);
+                let size = (self.note.text_size(t.font_size) * zoom).max(1.0);
                 let galley = painter.layout(
                     t.text.clone(),
                     FontId::proportional(size),
@@ -2420,6 +2515,13 @@ impl EditorApp {
                     }
                 }
             }
+            Element::Voice(v) => {
+                let r = Rect::from_min_max(
+                    to_screen(v.rect.left, v.rect.top),
+                    to_screen(v.rect.right, v.rect.bottom),
+                );
+                self.paint_voice(painter, r, v);
+            }
             Element::Opaque(_) => {}
         }
     }
@@ -2449,7 +2551,9 @@ impl EditorApp {
         let pos = response.interact_pointer_pos().or(response.hover_pos());
         let Some(pos) = pos else { return };
         // A click on the page outside the text being typed ends the edit.
-        if self.editing_text.is_some() && (response.clicked() || response.drag_started()) {
+        if (self.editing_text.is_some() || self.editing_body.is_some())
+            && (response.clicked() || response.drag_started())
+        {
             self.finish_text_edit();
             if self.tool == Tool::Text {
                 return;
@@ -2537,6 +2641,14 @@ impl EditorApp {
                     self.current_page = pi;
                     let hit = self.hit_test(pi, p);
                     self.selection = hit.map(|i| (pi, i));
+                    if response.clicked() {
+                        if let Some(i) = hit {
+                            self.click_voice(pi, i, p);
+                        } else if self.on_body_text(pi, p) {
+                            self.start_body_edit(pi, p);
+                            return;
+                        }
+                    }
                     if response.drag_started()
                         && let Some(i) = hit
                         && self.note.pages[pi].elements[i].is_movable()
@@ -2568,10 +2680,14 @@ impl EditorApp {
                         self.start_text_edit(pi, i);
                         return;
                     }
+                    if self.on_body_text(pi, p) {
+                        self.start_body_edit(pi, p);
+                        return;
+                    }
                     let page_w = self.note.pages[pi].width as f32;
                     let size = self.settings.text_size * self.text_scale(pi);
                     let w = (page_w * 0.5).min(page_w - p[0]).max(120.0);
-                    let h = size * self.note.density * 1.6 + 16.0;
+                    let h = self.note.text_size(size) * 1.6 + 16.0;
                     self.push_undo();
                     self.note.pages[pi]
                         .elements
@@ -2615,20 +2731,20 @@ impl EditorApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(action) = &self.pending {
             let label = match action {
-                Pending::Quit => "Çıkmadan önce kaydedilsin mi?",
-                _ => "Kaydedilmemiş değişiklikler var. Kaydedilsin mi?",
+                Pending::Quit => tr().save_before_quit,
+                _ => tr().save_changes,
             };
             let mut choice = None;
             egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
                 ui.label(label);
                 ui.horizontal(|ui| {
-                    if ui.button("Kaydet").clicked() {
+                    if ui.button(tr().save).clicked() {
                         choice = Some(0);
                     }
-                    if ui.button("Kaydetme").clicked() {
+                    if ui.button(tr().dont_save).clicked() {
                         choice = Some(1);
                     }
-                    if ui.button("İptal").clicked() {
+                    if ui.button(tr().cancel).clicked() {
                         choice = Some(2);
                     }
                 });
@@ -2637,7 +2753,10 @@ impl EditorApp {
                 let action = self.pending.take().unwrap();
                 let proceed = match c {
                     0 => self.save(false),
-                    1 => true,
+                    1 => {
+                        self.forget_recording_files();
+                        true
+                    }
                     _ => false,
                 };
                 if proceed {
@@ -2654,7 +2773,7 @@ impl EditorApp {
 
         if !self.errors.is_empty() {
             let mut open = true;
-            egui::Window::new("Sorun")
+            egui::Window::new(tr().problem)
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
@@ -2669,40 +2788,59 @@ impl EditorApp {
 
         if self.show_info {
             let mut open = true;
-            egui::Window::new("Bu not hakkında").open(&mut open).default_width(460.0).default_pos([360.0, 160.0]).show(ctx, |ui| {
-                let counts = self.note.pages.iter().flat_map(|p| &p.elements).fold([0usize; 4], |mut c, e| {
-                    c[match e {
-                        Element::Stroke(_) => 0,
-                        Element::Text(_) => 1,
-                        Element::Image(_) => 2,
-                        Element::Opaque(_) => 3,
-                    }] += 1;
-                    c
+            egui::Window::new(tr().about_note)
+                .open(&mut open)
+                .default_width(460.0)
+                .default_pos([360.0, 160.0])
+                .show(ctx, |ui| {
+                    let counts = self.note.pages.iter().flat_map(|p| &p.elements).fold(
+                        [0usize; 5],
+                        |mut c, e| {
+                            c[match e {
+                                Element::Stroke(_) => 0,
+                                Element::Text(_) => 1,
+                                Element::Image(_) => 2,
+                                Element::Voice(_) => 4,
+                                Element::Opaque(_) => 3,
+                            }] += 1;
+                            c
+                        },
+                    );
+                    ui.label(fill(
+                        tr().note_counts,
+                        &[
+                            &self.note.pages.len(),
+                            &counts[0],
+                            &counts[1],
+                            &counts[2],
+                            &counts[3],
+                        ],
+                    ));
+                    let recordings = self.note.recordings().len();
+                    if recordings > 0 {
+                        ui.label(format!("{}: {recordings}", tr().recordings));
+                    }
+                    if self.note.pages.iter().any(|p| p.has_special_background) {
+                        ui.label(tr().special_background);
+                    }
+                    for w in &self.note.warnings {
+                        ui.label(format!("• {w}"));
+                    }
+                    if !self.note.diagnostics.is_empty() {
+                        ui.collapsing(
+                            fill(tr().technical_details, &[&self.note.diagnostics.len()]),
+                            |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(220.0)
+                                    .show(ui, |ui| {
+                                        for w in &self.note.diagnostics {
+                                            ui.small(w);
+                                        }
+                                    });
+                            },
+                        );
+                    }
                 });
-                ui.label(format!(
-                    "{} sayfa · {} çizim · {} yazı kutusu · {} resim · {} düzenlenemeyen öğe",
-                    self.note.pages.len(),
-                    counts[0],
-                    counts[1],
-                    counts[2],
-                    counts[3]
-                ));
-                if self.note.pages.iter().any(|p| p.has_special_background) {
-                    ui.label("Bazı sayfaların PDF veya şablon arka planı var. Ekranda gösterilmeyebilir ama dosyada korunur.");
-                }
-                for w in &self.note.warnings {
-                    ui.label(format!("• {w}"));
-                }
-                if !self.note.diagnostics.is_empty() {
-                    ui.collapsing(format!("Teknik ayrıntılar ({})", self.note.diagnostics.len()), |ui| {
-                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                            for w in &self.note.diagnostics {
-                                ui.small(w);
-                            }
-                        });
-                    });
-                }
-            });
             if !open {
                 self.show_info = false;
             }
@@ -2710,26 +2848,34 @@ impl EditorApp {
 
         if self.show_about {
             let mut open = true;
-            egui::Window::new("Hakkında").open(&mut open).default_width(520.0).default_pos([300.0, 120.0]).show(ctx, |ui| {
-                ui.label(format!("sdocx-editor {} · GPL-3.0", env!("CARGO_PKG_VERSION")));
-                ui.label("Samsung Notes (.sdocx) dosyalarını açar, düzenler ve kaydeder. Samsung ile bağlantısı yoktur.");
-                ui.separator();
-                ui.label("Çalışanlar:");
-                ui.label("• El yazısı, yazı kutuları, resimler, not metni ve başlık okunur ve aslına yakın çizilir.");
-                ui.label("• Yeni çizim, vurgu, yazı kutusu, resim, sayfa ekleme/silme, taşıma, silgi, geri al.");
-                ui.label("• Dokunulmayan sayfalar ve nesneler dosyaya bayt bayt aynen geri yazılır.");
-                ui.label("• PDF olarak dışa aktarma.");
-                ui.separator();
-                ui.label("Sınırlamalar:");
-                ui.label("• Kilitli (şifreli) notlar açılamaz.");
-                ui.label("• Yeni çizimler tek tip kalemle (dolma kalem) kaydedilir; basınç algılanmaz.");
-                ui.label("• Şekil, tablo, formül, ses kaydı gibi öğeler korunur ama düzenlenemez.");
-                ui.label("• Not metni değiştirilirse biçimlendirmesi (kalın, renk, liste) sadeleşir.");
-                ui.label("• PDF arka planlı sayfalarda PDF ekranda görünmeyebilir; dosyada korunur.");
-                ui.label("• Kaydedilen dosyalar Samsung'un bütünlük özetleriyle doğrulanır, ancak Samsung Notes'un kendisiyle test edilmemiştir.");
-                ui.separator();
-                ui.label("Okuma: twangodev/sdocx (GPL-3.0). Yazma: Downhillghost/Dietrich (MIT) yazıcısının Rust uyarlaması.");
-            });
+            egui::Window::new(tr().about)
+                .open(&mut open)
+                .default_width(520.0)
+                .default_pos([300.0, 120.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "sdocx-editor {} · GPL-3.0",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                    ui.label(tr().about_intro);
+                    ui.separator();
+                    ui.label(tr().works_heading);
+                    ui.label(tr().works_read);
+                    ui.label(tr().works_edit);
+                    ui.label(tr().works_audio);
+                    ui.label(tr().works_untouched);
+                    ui.label(tr().works_pdf);
+                    ui.separator();
+                    ui.label(tr().limits_heading);
+                    ui.label(tr().limit_locked);
+                    ui.label(tr().limit_pen);
+                    ui.label(tr().limit_objects);
+                    ui.label(tr().limit_text);
+                    ui.label(tr().limit_pdf);
+                    ui.label(tr().limit_untested);
+                    ui.separator();
+                    ui.label(tr().credits);
+                });
             if !open {
                 self.show_about = false;
             }
@@ -2746,6 +2892,7 @@ impl eframe::App for EditorApp {
         let ctx = ui.ctx().clone();
         let pal = self.pal();
         self.poll_worker(&ctx);
+        self.poll_audio(&ctx);
 
         // .sdocx files dropped onto the window (images are handled by the canvas).
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -2765,16 +2912,23 @@ impl eframe::App for EditorApp {
             if ext == "sdocx" {
                 self.request_action(Pending::Open(Some(p)));
                 break;
+            } else if audio::EXTS.contains(&ext.as_str()) {
+                self.add_audio_path(p);
             } else if !IMAGE_EXTS.contains(&ext.as_str()) {
-                self.errors
-                    .push("Yalnızca .sdocx notları ve resimler bırakılabilir.".into());
+                self.errors.push(tr().drop_unsupported.into());
             }
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) && self.modified && self.pending.is_none()
+        if ctx.input(|i| i.viewport().close_requested())
+            && (self.modified || self.recording_active())
+            && self.pending.is_none()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(Pending::Quit);
+            if self.recording_active() {
+                self.request_action(Pending::Quit); // explains what to do first
+            } else {
+                self.pending = Some(Pending::Quit);
+            }
         }
 
         self.handle_shortcuts(&ctx);
@@ -2786,7 +2940,7 @@ impl eframe::App for EditorApp {
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Yeni not".into())
+                .unwrap_or_else(|| tr().new_note.into())
         );
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
 
@@ -2820,6 +2974,14 @@ impl eframe::App for EditorApp {
                 .default_size(320.0)
                 .size_range(240.0..=600.0)
                 .show(ui, |ui| self.body_drawer(ui));
+        }
+        if self.show_recordings {
+            egui::Panel::right("recordings")
+                .frame(drawer)
+                .resizable(true)
+                .default_size(300.0)
+                .size_range(240.0..=480.0)
+                .show(ui, |ui| self.recordings_drawer(ui));
         }
         let canvas_rect = egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.canvas))
