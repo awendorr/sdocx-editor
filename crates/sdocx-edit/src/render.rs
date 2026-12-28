@@ -1,6 +1,7 @@
 //! High-fidelity page rendering through the `sdocx` crate's SVG renderer.
 
 use crate::Error;
+use crate::i18n::{fill, tr};
 use crate::model::{Element, Note};
 
 /// What to include when rendering.
@@ -53,8 +54,8 @@ pub fn render_pages(
             crate::save_bytes(&n)?.0
         }
     };
-    let doc = sdocx::parse_bytes(&bytes)
-        .map_err(|e| Error::Format(format!("Önizleme oluşturulamadı: {e}")))?;
+    let doc =
+        sdocx::parse_bytes(&bytes).map_err(|e| Error::Format(fill(tr().preview_failed, &[&e])))?;
     let options = sdocx::RenderOptions::default();
     let layout = sdocx::layout_document(&doc);
     let mut cache = sdocx::DocumentTextCache::default();
@@ -105,13 +106,13 @@ impl Rasterizer {
     /// Renders `svg` scaled by `scale`; sides are capped at `max_side` pixels.
     pub fn rasterize(&self, svg: &str, scale: f32, max_side: u32) -> Result<RgbaImage, Error> {
         let tree = resvg::usvg::Tree::from_str(svg, &self.options)
-            .map_err(|e| Error::Format(format!("SVG okunamadı: {e}")))?;
+            .map_err(|e| Error::Format(fill(tr().svg_failed, &[&e])))?;
         let size = tree.size();
         let fit = (max_side as f32 / size.width().max(size.height())).min(scale);
         let w = (size.width() * fit).ceil().max(1.0) as u32;
         let h = (size.height() * fit).ceil().max(1.0) as u32;
         let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)
-            .ok_or_else(|| Error::Format("Bellek ayrılamadı".into()))?;
+            .ok_or_else(|| Error::Format(tr().out_of_memory.into()))?;
         resvg::render(
             &tree,
             resvg::tiny_skia::Transform::from_scale(fit, fit),
@@ -137,12 +138,12 @@ impl Rasterizer {
 /// Exports the note to a vector PDF with the `sdocx` crate's PDF renderer.
 pub fn export_pdf(note: &Note) -> Result<Vec<u8>, Error> {
     let (bytes, _) = crate::save_bytes(note)?;
-    let doc = sdocx::parse_bytes(&bytes)
-        .map_err(|e| Error::Format(format!("PDF oluşturulamadı: {e}")))?;
+    let doc =
+        sdocx::parse_bytes(&bytes).map_err(|e| Error::Format(fill(tr().pdf_failed, &[&e])))?;
     sdocx::render_document_pdf(
         &doc,
         &sdocx::RenderOptions::default(),
         &sdocx::PdfOptions::default(),
     )
-    .map_err(|e| Error::Format(format!("PDF oluşturulamadı: {e}")))
+    .map_err(|e| Error::Format(fill(tr().pdf_failed, &[&e])))
 }

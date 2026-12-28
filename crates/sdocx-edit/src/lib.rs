@@ -6,6 +6,7 @@
 
 pub mod bin;
 pub mod encode;
+pub mod i18n;
 pub mod import;
 pub mod model;
 pub mod render;
@@ -21,14 +22,16 @@ pub use render::{
 pub use save::{SaveReport, save, save_bytes};
 pub use verify::{VerifyReport, verify_bytes};
 
+fn file_error(e: &std::io::Error) -> String {
+    i18n::fill(i18n::tr().file_error, &[e])
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Dosya hatası: {0}")]
+    #[error("{}", file_error(.0))]
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Format(String),
-    #[error(
-        "Bu not kilitli (şifreli). Kilitli Samsung Notes notları açılamaz; önce telefonda kilidini kaldırıp yeniden dışa aktarın."
-    )]
+    #[error("{}", i18n::tr().encrypted)]
     Encrypted,
 }

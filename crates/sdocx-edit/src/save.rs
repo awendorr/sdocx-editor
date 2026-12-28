@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::Error;
 use crate::bin::{identity_hash, now_us, rd_str16, rd_u16, rd_u32, sha256};
 use crate::encode::{self, DEFAULT_NOTE_VERTICAL_PADDING, PAGE_FOOTER};
+use crate::i18n::tr;
 use crate::model::*;
 
 /// Result of a save.
@@ -365,10 +366,7 @@ pub fn save_bytes(note: &Note) -> Result<(Vec<u8>, SaveReport), Error> {
         }
         _ => {
             if src.is_some() {
-                report.notes.push(
-                    "Başlık veya not metni değiştiği için note.note yeniden yazıldı; metin biçimlendirmesi (kalın, renk, liste vb.) sadeleşti."
-                        .into(),
-                );
+                report.notes.push(tr().text_simplified.into());
             }
             encode::note_file(&note.title, &note.body, width, height, vpad, now).0
         }
