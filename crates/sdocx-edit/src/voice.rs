@@ -97,6 +97,48 @@ pub(crate) fn record(media_id: u32, title: &str, seconds: u32) -> Vec<u8> {
     b.into_inner()
 }
 
+/// The same payload with another title; every other field is kept.
+pub(crate) fn with_title(payload: &[u8], title: &str) -> Option<Vec<u8>> {
+    parse(payload)?;
+    let at = rd_u32(payload, 0)? as usize;
+    let size = rd_u32(payload, at)? as usize;
+    let mask_at = at + 12 + usize::from(*payload.get(at + 10)?);
+    let start = at + rd_u32(payload, at + 6)? as usize + 4; // after the media id
+    let end = if payload.get(mask_at)? & 2 != 0 {
+        rd_str16(payload, start)?.1
+    } else {
+        start
+    };
+    if end > at + size {
+        return None;
+    }
+    let mut text = Buf::new();
+    text.str16(title);
+    let mut out = payload.to_vec();
+    out.splice(start..end, text.into_inner());
+    out[mask_at] |= 2;
+    let size = (size + out.len() - payload.len()) as u32;
+    out[at..at + 4].copy_from_slice(&size.to_le_bytes());
+    Some(out)
+}
+
+/// Renames a stored page object. Its hash covers the object's id and time only.
+pub(crate) fn rename_raw(raw: &mut RawObject, title: &str) -> bool {
+    let old = payload(raw);
+    let Some(new) = with_title(old, title) else {
+        return false;
+    };
+    let Some(size) = rd_u32(&raw.bytes, 3) else {
+        return false;
+    };
+    let size = (size as usize + new.len() - old.len()) as u32;
+    let mut bytes = raw.bytes[..OBJECT_HEADER].to_vec();
+    bytes[3..7].copy_from_slice(&size.to_le_bytes());
+    bytes.extend(new);
+    raw.bytes = Arc::new(bytes);
+    true
+}
+
 /// Moves a stored object by editing only its rectangle, so every other field is kept.
 /// The stored hash covers the object's id and time, not its position.
 pub(crate) fn move_raw(raw: &mut RawObject, from: Rect, to: Rect) -> bool {
@@ -162,7 +204,12 @@ mod tests {
                 duration: Some(61)
             })
         );
+        let renamed = with_title(&p, "Clase del lunes").unwrap();
+        let mut expected = 4u32.to_le_bytes().to_vec();
+        expected.extend(record(7, "Clase del lunes", 61));
+        assert_eq!(renamed, expected);
         for n in 0..p.len() {
+            assert_eq!(with_title(&p[..n], "a"), None);
             assert_eq!(parse(&p[..n]), None);
         }
         for i in 0..p.len() {

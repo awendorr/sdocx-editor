@@ -161,6 +161,9 @@ pub static ES: Strings = Strings {
     play: "Reproducir",
     pause: "Pausar",
     save_audio: "Guardar audio como…",
+    rename: "Cambiar nombre",
+    rename_hint: "Nombre de la grabación",
+    rename_failed: "Aquí no se puede cambiar el nombre de esta grabación.",
     audio_saved: "Audio guardado: {0}",
     recording_on_page: "Página {0}",
     recording_in_text: "En el texto de la nota",
@@ -176,5 +179,5 @@ pub static ES: Strings = Strings {
     ffmpeg_missing: "Para esto hace falta el programa ffmpeg, que no está instalado.",
     finish_recording_first: "Primero detén o descarta la grabación.",
     recording_recovered: "Se ha recuperado una grabación que no se llegó a guardar en ninguna nota: {0}",
-    works_audio: "• Grabaciones de voz: reproducirlas, grabar, añadir archivos de audio, moverlas, borrarlas y guardarlas aparte.",
+    works_audio: "• Grabaciones de voz: reproducirlas, grabar, añadir archivos de audio, cambiarles el nombre, moverlas, borrarlas y guardarlas aparte.",
 };

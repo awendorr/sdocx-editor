@@ -171,6 +171,13 @@ pub struct Recording {
     pub place: RecordingPlace,
 }
 
+impl Recording {
+    /// The media id that the note puts before the file name.
+    fn media_id(&self) -> Option<u32> {
+        self.name.split_once('@')?.0.parse().ok()
+    }
+}
+
 /// An object this editor cannot edit (shapes, tables, formulas, web cards…).
 /// It is drawn by the high-fidelity renderer and written back unchanged.
 #[derive(Debug, Clone)]
@@ -516,9 +523,58 @@ impl Note {
             }
         }
         if let Some(s) = &self.source {
+            let first = out.len();
             out.extend(s.loose_recordings.iter().cloned());
+            // Titles inside the text may have been edited.
+            if out[first..].iter().any(|r| r.place == RecordingPlace::Text)
+                && let Some(bytes) = self.stored_text()
+            {
+                let titles = crate::text::voice_titles(bytes);
+                for r in &mut out[first..] {
+                    if r.place == RecordingPlace::Text
+                        && let Some((_, t)) =
+                            titles.iter().find(|(id, _)| Some(*id) == r.media_id())
+                    {
+                        r.title.clone_from(t);
+                    }
+                }
+            }
         }
         out
+    }
+
+    /// Gives a recording another title. Returns false if the note cannot store it.
+    pub fn rename_recording(&mut self, r: &Recording, title: &str) -> bool {
+        match r.place {
+            RecordingPlace::Page(pi, ei) => {
+                let Some(page) = self.pages.get_mut(pi) else {
+                    return false;
+                };
+                let Some(Element::Voice(v)) = page.elements.get_mut(ei) else {
+                    return false;
+                };
+                if v.raw
+                    .as_mut()
+                    .is_some_and(|raw| !crate::voice::rename_raw(raw, title))
+                {
+                    v.raw = None;
+                }
+                title.clone_into(&mut v.title);
+                page.dirty = true;
+                true
+            }
+            RecordingPlace::Text => {
+                let (Some(id), Some(bytes)) = (r.media_id(), self.stored_text()) else {
+                    return false;
+                };
+                let Ok(new) = crate::text::rename_voice(bytes, id, title) else {
+                    return false;
+                };
+                self.text_bytes = Some(Arc::new(new));
+                true
+            }
+            RecordingPlace::Unplaced => false,
+        }
     }
 
     pub fn text_changed(&self) -> bool {

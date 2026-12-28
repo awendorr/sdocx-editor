@@ -67,6 +67,15 @@ struct Object {
     at: usize,
 }
 
+impl Object {
+    /// The object itself, when it is a recording.
+    fn data(&self) -> Option<&[u8]> {
+        let size = rd_u32(&self.bytes, 0)? as usize;
+        (rd_u32(&self.bytes, 4)? == u32::from(crate::voice::OBJECT_TYPE))
+            .then(|| self.bytes.get(8..size.checked_add(8)?))?
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Common {
     units: Vec<u16>,
@@ -667,6 +676,40 @@ pub fn body_styles(bytes: &[u8]) -> Vec<(Range<usize>, TextStyle)> {
         }
     }
     runs
+}
+
+/// Titles of the recordings inside the body, by media id.
+pub(crate) fn voice_titles(bytes: &[u8]) -> Vec<(u32, String)> {
+    let Ok(body) = NoteFile::parse(bytes).and_then(|f| TextObject::parse(f.body)) else {
+        return Vec::new();
+    };
+    let objects = body.common.objects.iter();
+    objects
+        .filter_map(|o| crate::voice::parse(o.data()?))
+        .map(|v| (v.media_id, v.title))
+        .collect()
+}
+
+/// Renames a recording inside the body.
+pub(crate) fn rename_voice(bytes: &[u8], media_id: u32, title: &str) -> Result<Vec<u8>> {
+    let file = NoteFile::parse(bytes)?;
+    let mut body = TextObject::parse(file.body)?;
+    let mut found = false;
+    for o in &mut body.common.objects {
+        let Some(data) = o.data() else { continue };
+        if crate::voice::parse(data).is_none_or(|v| v.media_id != media_id) {
+            continue;
+        }
+        let end = 8 + data.len();
+        let new = crate::voice::with_title(data, title).ok_or(BAD)?;
+        o.bytes[..4].copy_from_slice(&(new.len() as u32).to_le_bytes());
+        o.bytes.splice(8..end, new);
+        found = true;
+    }
+    if !found {
+        return Err(BAD);
+    }
+    Ok(file.write(file.title, &body.write(file.body), now_us()))
 }
 
 /// Which part of the body is on each page, in UTF-16 positions.

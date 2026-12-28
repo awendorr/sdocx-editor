@@ -614,6 +614,7 @@ impl EditorApp {
     fn save(&mut self, save_as: bool) -> bool {
         self.finish_text_edit();
         self.settle_drawer_text();
+        self.finish_rename(true);
         let target = match (&self.path, save_as || self.opened_not_saved) {
             (Some(p), false) => Some(p.clone()),
             _ => {
@@ -2294,6 +2295,9 @@ impl EditorApp {
                                 };
                                 if ui.button(label).clicked() {
                                     self.toggle_play(&v.data, v.duration);
+                                }
+                                if ui.button(tr().rename).clicked() {
+                                    self.start_rename_at(pi, ei);
                                 }
                             }
                             Element::Opaque(o) => {

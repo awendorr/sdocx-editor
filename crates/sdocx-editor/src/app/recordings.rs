@@ -23,6 +23,9 @@ pub(super) struct Audio {
     incoming: Option<(ReadyRx, String)>,
     /// Copies on disk of recordings that are not in a saved note yet.
     unsaved_files: Vec<PathBuf>,
+    /// The recording being renamed, and the name typed so far.
+    renaming: Option<(RecordingPlace, String, String)>,
+    focus_name: bool,
 }
 
 fn temp_dir() -> PathBuf {
@@ -156,6 +159,8 @@ impl EditorApp {
             .find(|r| !page.elements.iter().any(|e| e.bounds().intersects(r)))
             .unwrap_or_else(|| at(ph * 0.04));
         let number = self.note.recordings().len() + 1;
+        // A new recording gets a number as its name, so ask for a better one.
+        let unnamed = ready.title.is_none();
         let title = ready
             .title
             .unwrap_or_else(|| fill(tr().recording_name, &[&number]));
@@ -177,6 +182,9 @@ impl EditorApp {
         self.scroll_to_page = Some(pi);
         self.page_changed(pi);
         self.status = tr().recording_added.into();
+        if unnamed {
+            self.start_rename_at(pi, self.note.pages[pi].elements.len() - 1);
+        }
     }
 
     fn start_recording(&mut self) {
@@ -256,6 +264,53 @@ impl EditorApp {
     pub(super) fn forget_recording_files(&mut self) {
         for f in self.audio.unsaved_files.drain(..) {
             let _ = std::fs::remove_file(f);
+        }
+    }
+
+    fn start_rename(&mut self, r: &Recording) {
+        self.finish_rename(true);
+        self.audio.renaming = Some((r.place, r.name.clone(), title_of(&r.title, &r.name)));
+        self.audio.focus_name = true;
+    }
+
+    /// Renames the recording of a card on a page, in the side panel.
+    pub(super) fn start_rename_at(&mut self, pi: usize, ei: usize) {
+        self.finish_text_edit();
+        let list = self.note.recordings();
+        let place = RecordingPlace::Page(pi, ei);
+        if let Some(r) = list.iter().find(|r| r.place == place) {
+            self.show_recordings = true;
+            self.show_body = false;
+            self.start_rename(r);
+        }
+    }
+
+    pub(super) fn finish_rename(&mut self, keep: bool) {
+        let Some((place, file, typed)) = self.audio.renaming.take() else {
+            return;
+        };
+        let title = typed.trim();
+        let list = self.note.recordings();
+        // Undo or another edit may have moved it meanwhile.
+        let Some(r) = list
+            .iter()
+            .find(|r| r.place == place && r.name == file)
+            .or_else(|| list.iter().find(|r| r.name == file))
+        else {
+            return;
+        };
+        if !keep || title.is_empty() || title == title_of(&r.title, &r.name) {
+            return;
+        }
+        let before = self.snapshot();
+        if !self.note.rename_recording(r, title) {
+            self.status = tr().rename_failed.into();
+            return;
+        }
+        self.push_undo_snapshot(before);
+        match r.place {
+            RecordingPlace::Page(pi, _) => self.page_changed(pi),
+            _ => self.text_version += 1,
         }
     }
 
@@ -387,7 +442,34 @@ impl EditorApp {
                 self.toggle_play(&r.data, r.duration);
             }
             ui.vertical(|ui| {
-                ui.add(egui::Label::new(title_of(&r.title, &r.name)).truncate());
+                let mut done = None;
+                match &mut self.audio.renaming {
+                    Some((place, file, typed)) if *place == r.place && *file == r.name => {
+                        let id = Id::NULL.with("rename-recording");
+                        let mut out = egui::TextEdit::singleline(typed)
+                            .id(id)
+                            .hint_text(tr().rename_hint)
+                            .desired_width(f32::INFINITY)
+                            .show(ui);
+                        if std::mem::take(&mut self.audio.focus_name) {
+                            out.response.request_focus();
+                            out.response.scroll_to_me(None);
+                            let end = egui::text::CCursor::new(typed.chars().count());
+                            let all =
+                                egui::text::CCursorRange::two(egui::text::CCursor::default(), end);
+                            out.state.cursor.set_char_range(Some(all));
+                            out.state.store(ui.ctx(), id);
+                        } else if out.response.lost_focus() {
+                            done = Some(!ui.input(|i| i.key_pressed(Key::Escape)));
+                        }
+                    }
+                    _ => {
+                        ui.add(egui::Label::new(title_of(&r.title, &r.name)).truncate());
+                    }
+                }
+                if let Some(keep) = done {
+                    self.finish_rename(keep);
+                }
                 let place = match r.place {
                     RecordingPlace::Page(p, _) => fill(tr().recording_on_page, &[&(p + 1)]),
                     RecordingPlace::Text => tr().recording_in_text.into(),
@@ -429,9 +511,17 @@ impl EditorApp {
                     .color(pal.weak),
             );
         }
-        if ui.small_button(tr().save_audio).clicked() {
-            self.save_audio(r);
-        }
+        ui.horizontal_wrapped(|ui| {
+            if r.place != RecordingPlace::Unplaced
+                && !self.preview
+                && ui.small_button(tr().rename).clicked()
+            {
+                self.start_rename(r);
+            }
+            if ui.small_button(tr().save_audio).clicked() {
+                self.save_audio(r);
+            }
+        });
         ui.add_space(4.0);
     }
 

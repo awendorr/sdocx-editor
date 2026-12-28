@@ -161,6 +161,9 @@ pub static EN: Strings = Strings {
     play: "Play",
     pause: "Pause",
     save_audio: "Save audio as…",
+    rename: "Rename",
+    rename_hint: "Name of the recording",
+    rename_failed: "This recording cannot be renamed here.",
     audio_saved: "Audio saved: {0}",
     recording_on_page: "Page {0}",
     recording_in_text: "In the note text",
@@ -176,5 +179,5 @@ pub static EN: Strings = Strings {
     ffmpeg_missing: "The ffmpeg program is needed for this and is not installed.",
     finish_recording_first: "Stop or discard the recording first.",
     recording_recovered: "A recording that was never saved in a note was recovered: {0}",
-    works_audio: "• Voice recordings: play, record, add audio files, move, delete and save them separately.",
+    works_audio: "• Voice recordings: play, record, add audio files, rename, move, delete and save them separately.",
 };

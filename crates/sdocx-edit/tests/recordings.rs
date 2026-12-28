@@ -121,6 +121,26 @@ fn moving_a_recording_changes_only_its_position() {
 }
 
 #[test]
+fn renaming_a_recording_keeps_everything_else() {
+    let (_, mut note) = with_two_recordings();
+    let r = note.recordings()[1].clone();
+    assert!(note.rename_recording(&r, "Clase de griego 😀"));
+    let kept = note.pages[0].elements[position(&note, "Clase de griego 😀")].raw();
+    assert!(
+        kept.is_some(),
+        "the original record is edited, not replaced"
+    );
+    let (bytes, note) = save_and_open(&note);
+    let list = note.recordings();
+    assert_eq!(list[0].title, "Grabación 1");
+    assert_eq!(list[1].title, "Clase de griego 😀");
+    assert_eq!(list[1].duration, r.duration);
+    assert_eq!(list[1].data, r.data);
+    assert_eq!(list[1].place, r.place);
+    assert_eq!(audio_entries(&bytes).len(), 2);
+}
+
+#[test]
 fn deleting_a_recording_removes_its_audio_and_undo_brings_it_back() {
     let (_, mut note) = with_two_recordings();
     let before = note.clone();

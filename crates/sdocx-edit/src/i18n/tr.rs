@@ -161,6 +161,9 @@ pub static TR: Strings = Strings {
     play: "Oynat",
     pause: "Duraklat",
     save_audio: "Sesi farklı kaydet…",
+    rename: "Yeniden adlandır",
+    rename_hint: "Kaydın adı",
+    rename_failed: "Bu kaydın adı burada değiştirilemez.",
     audio_saved: "Ses kaydedildi: {0}",
     recording_on_page: "Sayfa {0}",
     recording_in_text: "Not metninde",
@@ -176,5 +179,5 @@ pub static TR: Strings = Strings {
     ffmpeg_missing: "Bunun için gereken ffmpeg programı kurulu değil.",
     finish_recording_first: "Önce kaydı durdurun veya silin.",
     recording_recovered: "Hiçbir nota kaydedilmemiş bir ses kaydı kurtarıldı: {0}",
-    works_audio: "• Ses kayıtları: oynatma, kaydetme, ses dosyası ekleme, taşıma, silme ve ayrı kaydetme.",
+    works_audio: "• Ses kayıtları: oynatma, kaydetme, ses dosyası ekleme, yeniden adlandırma, taşıma, silme ve ayrı kaydetme.",
 };
