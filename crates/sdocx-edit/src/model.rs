@@ -6,7 +6,10 @@
 //! written back byte-for-byte, so pen types and features this editor does not
 //! understand survive a save.
 
+use std::fmt;
 use std::sync::Arc;
+
+use crate::i18n::{fill, tr};
 
 /// Colour as `0xAARRGGBB`.
 pub type Argb = u32;
@@ -135,7 +138,7 @@ pub struct Image {
 #[derive(Debug, Clone)]
 pub struct Opaque {
     pub bounds: Rect,
-    pub kind: String,
+    pub kind: ObjectKind,
     pub raw: RawObject,
     /// Hidden objects (e.g. on inactive layers) are kept but not selectable.
     pub hidden: bool,
@@ -268,6 +271,77 @@ pub struct NoteSource {
     pub encrypted: bool,
 }
 
+/// What an item is that is kept but cannot be edited. Displayed in the current language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectKind {
+    Shape,
+    Line,
+    Group,
+    Voice,
+    Formula,
+    Table,
+    CodeBlock,
+    Link,
+    Video,
+    Painting,
+    Attachment,
+    TextBox,
+    Image,
+    Drawing,
+    Other(u32),
+}
+
+impl fmt::Display for ObjectKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let t = tr();
+        f.write_str(match self {
+            Self::Shape => t.kind_shape,
+            Self::Line => t.kind_line,
+            Self::Group => t.kind_group,
+            Self::Voice => t.kind_voice,
+            Self::Formula => t.kind_formula,
+            Self::Table => t.kind_table,
+            Self::CodeBlock => t.kind_code,
+            Self::Link => t.kind_link,
+            Self::Video => t.kind_video,
+            Self::Painting => t.kind_painting,
+            Self::Attachment => t.kind_attachment,
+            Self::TextBox => t.kind_text_box,
+            Self::Image => t.kind_image,
+            Self::Drawing => t.kind_drawing,
+            Self::Other(id) => return f.write_str(&fill(t.kind_other, &[id])),
+        })
+    }
+}
+
+/// Something the user should know about a note. Displayed in the current language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Warning {
+    /// The raw data of the page with this id is missing.
+    MissingPageData(String),
+    /// A page has this many layers.
+    Layers(usize),
+    /// Items that are kept but cannot be edited, with how many there are of each.
+    NotEditable(Vec<(ObjectKind, usize)>),
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&match self {
+            Self::MissingPageData(id) => fill(tr().warn_page_data, &[id]),
+            Self::Layers(n) => fill(tr().warn_layers, &[n]),
+            Self::NotEditable(items) => {
+                let mut list: Vec<String> = items
+                    .iter()
+                    .map(|(kind, n)| fill(tr().object_count, &[n, kind]))
+                    .collect();
+                list.sort();
+                fill(tr().warn_objects, &[&list.join(", ")])
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Note {
     pub title: String,
@@ -277,8 +351,8 @@ pub struct Note {
     /// Samsung text sizes are multiplied by this (page width / 360) to get page units.
     pub density: f32,
     pub source: Option<Arc<NoteSource>>,
-    /// Things the user should know about this note (in Turkish).
-    pub warnings: Vec<String>,
+    /// Things the user should know about this note.
+    pub warnings: Vec<Warning>,
     /// Technical parser diagnostics.
     pub diagnostics: Vec<String>,
 }

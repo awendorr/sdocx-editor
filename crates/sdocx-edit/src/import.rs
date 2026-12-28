@@ -8,18 +8,19 @@ use sdocx::{PageElement, PageObject, PageObjectContent, StoredObject};
 
 use crate::Error;
 use crate::bin::{identity_hash, rd_str16, rd_u16, rd_u32, rd_u64, sha256};
+use crate::i18n::{fill, tr};
 use crate::model::*;
 
 /// Reads every entry of the archive, relative to the folder holding `note.note`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn read_entries(bytes: &[u8]) -> Result<Vec<(String, Arc<Vec<u8>>)>, Error> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| Error::Format(format!("ZIP okunamadı: {e}")))?;
+        .map_err(|e| Error::Format(fill(tr().zip_failed, &[&e])))?;
     let mut all = Vec::new();
     for i in 0..zip.len() {
         let mut f = zip
             .by_index(i)
-            .map_err(|e| Error::Format(format!("ZIP girdisi okunamadı: {e}")))?;
+            .map_err(|e| Error::Format(fill(tr().zip_entry_failed, &[&e])))?;
         if f.is_dir() {
             continue;
         }
@@ -115,24 +116,24 @@ fn layer_identity(page: &[u8], l: &sdocx::StoredLayer) -> Option<(String, u64)> 
     Some((id, time))
 }
 
-fn kind_name(t: sdocx::ObjectType) -> String {
+fn object_kind(t: sdocx::ObjectType) -> ObjectKind {
     use sdocx::ObjectType as T;
     match t {
-        T::Shape => "şekil".into(),
-        T::Line => "çizgi/ok".into(),
-        T::Container => "grup".into(),
-        T::Voice => "ses kaydı".into(),
-        T::Formula | T::Math | T::Plot => "formül".into(),
-        T::Table | T::DeprecatedTable => "tablo".into(),
-        T::CodeBlock => "kod bloğu".into(),
-        T::Web | T::Link => "bağlantı".into(),
-        T::Video => "video".into(),
-        T::Painting => "boyama".into(),
-        T::AttachedFile => "ek dosya".into(),
-        T::TextBox => "yazı kutusu".into(),
-        T::Image => "resim".into(),
-        T::Stroke | T::StrokeBrush | T::StrokeGroup => "çizim".into(),
-        other => format!("nesne {}", other.raw()),
+        T::Shape => ObjectKind::Shape,
+        T::Line => ObjectKind::Line,
+        T::Container => ObjectKind::Group,
+        T::Voice => ObjectKind::Voice,
+        T::Formula | T::Math | T::Plot => ObjectKind::Formula,
+        T::Table | T::DeprecatedTable => ObjectKind::Table,
+        T::CodeBlock => ObjectKind::CodeBlock,
+        T::Web | T::Link => ObjectKind::Link,
+        T::Video => ObjectKind::Video,
+        T::Painting => ObjectKind::Painting,
+        T::AttachedFile => ObjectKind::Attachment,
+        T::TextBox => ObjectKind::TextBox,
+        T::Image => ObjectKind::Image,
+        T::Stroke | T::StrokeBrush | T::StrokeGroup => ObjectKind::Drawing,
+        other => ObjectKind::Other(other.raw().into()),
     }
 }
 
@@ -177,7 +178,7 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
             if encrypted {
                 return Err(Error::Encrypted);
             }
-            return Err(Error::Format(format!("Not çözümlenemedi: {e}")));
+            return Err(Error::Format(fill(tr().parse_failed, &[&e])));
         }
     };
     let encrypted = parsed
@@ -237,7 +238,7 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
         .collect();
 
     let mut pages = Vec::new();
-    let mut unsupported: HashMap<String, usize> = HashMap::new();
+    let mut unsupported: HashMap<ObjectKind, usize> = HashMap::new();
     for (page, stored) in doc.pages.iter().zip(parsed.stored_pages.iter()) {
         let Some(src) = stored
             .source_bytes
@@ -245,7 +246,7 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
             .map(|b| Arc::new(b.clone()))
             .or_else(|| get(&stored.archive_entry))
         else {
-            warnings.push(format!("Sayfa {} için ham veri bulunamadı.", page.uuid));
+            warnings.push(Warning::MissingPageData(page.uuid.clone()));
             continue;
         };
         let sp = &stored.page;
@@ -352,8 +353,8 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
                 _ => None,
             };
             let el = el.unwrap_or_else(|| {
-                let kind = kind_name(so.object_type);
-                *unsupported.entry(kind.clone()).or_default() += 1;
+                let kind = object_kind(so.object_type);
+                *unsupported.entry(kind).or_default() += 1;
                 let bounds = so
                     .base_metadata(&src)
                     .map(|m| rect_of(&m.bbox))
@@ -376,11 +377,8 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
         let has_special_background = bg.pdf_paper.as_ref().is_some_and(|p| !p.is_empty())
             || bg.template_uri.is_some()
             || bg.image_id.is_some();
-        if layers.len() > 1 && !warnings.iter().any(|w: &String| w.contains("katman")) {
-            warnings.push(format!(
-                "Bir sayfada {} katman var; yalnızca etkin katman düzenlenebilir, diğerleri olduğu gibi korunur.",
-                layers.len()
-            ));
+        if layers.len() > 1 && !warnings.iter().any(|w| matches!(w, Warning::Layers(_))) {
+            warnings.push(Warning::Layers(layers.len()));
         }
 
         pages.push(Page {
@@ -405,15 +403,7 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
     }
 
     if !unsupported.is_empty() {
-        let mut list: Vec<_> = unsupported
-            .into_iter()
-            .map(|(k, n)| format!("{n} {k}"))
-            .collect();
-        list.sort();
-        warnings.push(format!(
-            "Düzenlenemeyen öğeler var ({}). Görünürler ve kaydederken olduğu gibi korunurlar.",
-            list.join(", ")
-        ));
+        warnings.push(Warning::NotEditable(unsupported.into_iter().collect()));
     }
 
     let title = meta

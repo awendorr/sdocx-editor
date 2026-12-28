@@ -11,6 +11,7 @@ Samsung Notes (`.sdocx`) notlarını Samsung Notes olmadan bilgisayarda açıp g
 - **Kaydetme:** `.sdocx` olarak. Dokunulmayan sayfalar, nesneler ve medya dosyaları kaynak dosyadan **bayt bayt aynen** kopyalanır; yalnızca değişen kısımlar yeniden yazılır. Her kayıttan önce dosya bağımsız okuyucuyla yeniden açılır ve Samsung'un SHA-256 bütünlük özetleri doğrulanır.
 - **Güvenli kayıt:** açılan bir notu ilk kez kaydederken varsayılan ad `… (düzenlendi).sdocx` olur. Aynı dosyanın üzerine yazarsanız önce `.sdocx.yedek` kopyası alınır.
 - **PDF olarak dışa aktarma** (vektör).
+- **Arayüz dili:** Türkçe, İngilizce ve İspanyolca. Sistem dilini izler; menüden (Dil) değiştirilebilir. *Interface in English, Spanish and Turkish: follows the system language, or choose one in the menu.*
 - **Önizleme modu:** notu tam olarak kaydedileceği hâliyle gösterir.
 - **Sade, modern arayüz:** ortalanmış araç çubuğu; kaleme, vurgulayıcıya ve silgiye ikinci kez tıklayınca açılan kalınlık, saydamlık ve 30 renklik palet; son kullanılan renkler; sayfa üzerinde doğrudan yazı yazma; seçili öğenin üstünde renk/boyut/silme çubuğu; sayfa küçük resimleri; açık ve koyu tema. Resimleri pencereye sürükleyip bırakarak da ekleyebilirsiniz.
 
@@ -54,6 +55,7 @@ Linux'ta `libxkbcommon-x11` ve OpenGL gerekir.
 
 - `crates/sdocx-edit`: düzenlenebilir model, içe aktarma, `.sdocx` yazıcı, doğrulama, sayfa çizimi ve PDF.
 - `crates/sdocx-editor`: egui/eframe masaüstü arayüzü.
+- `crates/sdocx-edit/src/i18n`: arayüz metinleri, her dil için bir dosya. Yeni dil eklemek için `en.rs` dosyasını çevirip `mod.rs` içindeki `Lang` türüne ekleyin. *Interface text, one file per language. To add one, translate `en.rs` and add it to `Lang` in `mod.rs`.*
 
 Testler (`cargo test -p sdocx-edit`) örnek notları açar, değiştirir, kaydeder ve kaydedilen dosyayı `sdocx` okuyucusuyla bütünlük kontrolü açık olarak yeniden okur.
 
