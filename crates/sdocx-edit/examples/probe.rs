@@ -19,6 +19,7 @@ fn main() {
                             sdocx_edit::Element::Stroke(_) => "stroke".to_string(),
                             sdocx_edit::Element::Text(t) => format!("text(fs={})", t.font_size),
                             sdocx_edit::Element::Image(_) => "image".into(),
+                            sdocx_edit::Element::Voice(_) => "voice".to_string(),
                             sdocx_edit::Element::Opaque(o) => format!("opaque:{}", o.kind),
                         })
                         .or_insert(0) += 1;

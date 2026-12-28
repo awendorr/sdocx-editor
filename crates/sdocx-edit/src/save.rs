@@ -11,6 +11,7 @@ use crate::bin::{identity_hash, now_us, rd_str16, rd_u16, rd_u32, sha256};
 use crate::encode::{self, DEFAULT_NOTE_VERTICAL_PADDING, PAGE_FOOTER};
 use crate::i18n::tr;
 use crate::model::*;
+use crate::text::TextError;
 
 /// Result of a save.
 #[derive(Debug, Default)]
@@ -35,14 +36,25 @@ impl MediaTable {
         {
             return id;
         }
-        let key = Arc::as_ptr(&img.data) as usize;
+        self.add(&img.data, &img.name)
+    }
+
+    /// The recording's audio is still stored under the id its original record uses.
+    fn has_voice(&self, v: &Voice) -> bool {
+        self.entries.iter().any(|m| {
+            Some(m.bind_id) == v.source_bind_id
+                && (Arc::ptr_eq(&m.data, &v.data) || m.data == v.data)
+        })
+    }
+
+    fn add(&mut self, data: &Arc<Vec<u8>>, name: &str) -> u32 {
+        let key = Arc::as_ptr(data) as usize;
         if let Some(&id) = self.by_data.get(&key) {
             return id;
         }
         let id = self.next_bind;
         self.next_bind += 1;
-        let clean: String = img
-            .name
+        let clean: String = name
             .chars()
             .map(|c| {
                 if "<>:\"/\\|?*@".contains(c) || (c as u32) < 32 {
@@ -60,9 +72,9 @@ impl MediaTable {
         let file_name = format!("{id}@{clean}");
         self.entries.push(MediaFile {
             bind_id: id,
-            raw_entry: Some(encode::media_entry(id, &file_name, &img.data, self.now)),
+            raw_entry: Some(encode::media_entry(id, &file_name, data, self.now)),
             file_name,
-            data: img.data.clone(),
+            data: data.clone(),
         });
         self.by_data.insert(key, id);
         id
@@ -77,6 +89,16 @@ fn element_objects(
     media: &mut MediaTable,
     now: u64,
 ) -> Vec<ObjectBytes> {
+    if let Element::Voice(v) = el {
+        if let Some(raw) = v.raw.as_ref().filter(|_| media.has_voice(v)) {
+            return vec![(raw.bytes.to_vec(), raw.hashes.clone())];
+        }
+        // New, or brought back by undo after a save that removed its audio.
+        let name = v.name.split_once('@').map_or(v.name.as_str(), |(_, n)| n);
+        let bind = media.add(&v.data, name);
+        let o = encode::encode_voice(v, bind, page.width, page.height, now);
+        return vec![(o.bytes, o.hashes)];
+    }
     if let Some(raw) = el.raw() {
         return vec![(raw.bytes.to_vec(), raw.hashes.clone())];
     }
@@ -95,6 +117,8 @@ fn element_objects(
             let o = encode::encode_image(i.rect, bind, page.width, page.height, now);
             vec![(o.bytes, o.hashes)]
         }
+        // Handled above.
+        Element::Voice(_) => Vec::new(),
         Element::Opaque(o) => vec![(o.raw.bytes.to_vec(), o.raw.hashes.clone())],
     }
 }
@@ -275,28 +299,51 @@ fn new_page(page: &Page, media: &mut MediaTable, now: u64) -> (Vec<u8>, [u8; 32]
     finish_page(out, &[hash], (&page.id, now))
 }
 
-/// Patches width/height in an existing `note.note` and refreshes its hash.
-fn patch_note_dims(bytes: &[u8], old: (u32, u32), new: (u32, u32)) -> Option<Vec<u8>> {
-    let mut at = 4;
-    at += 1 + *bytes.get(at)? as usize;
-    at += 1 + *bytes.get(at)? as usize;
-    at += 4;
-    at = rd_str16(bytes, at)?.1;
-    at += 4 + 8 + 8;
-    if rd_u32(bytes, at)? != old.0 || rd_u32(bytes, at + 4)? != old.1 || bytes.len() < at + 8 + 32 {
-        return None;
+fn note_height(pages: &[Page], width: u32, vpad: u32) -> u32 {
+    pages
+        .iter()
+        .map(|p| (u64::from(p.height) * u64::from(width) / u64::from(p.width.max(1))) as u32)
+        .sum::<u32>()
+        + vpad * (pages.len().saturating_sub(1) as u32)
+}
+
+/// Media ids of recordings that were on a page and are not any more. Their audio is
+/// removed too, so a deleted recording does not stay hidden in the file.
+fn removed_voices(note: &Note, src: &NoteSource) -> Vec<u32> {
+    // Other layers are copied without reading their recordings.
+    if note
+        .pages
+        .iter()
+        .filter_map(|p| p.source.as_ref())
+        .any(|s| s.layer_count > 1)
+    {
+        return Vec::new();
     }
-    let mut out = bytes.to_vec();
-    out[at..at + 4].copy_from_slice(&new.0.to_le_bytes());
-    out[at + 4..at + 8].copy_from_slice(&new.1.to_le_bytes());
-    let n = out.len();
-    let hash = sha256(&out[..n - 32]);
-    out[n - 32..].copy_from_slice(&hash);
-    Some(out)
+    let kept: Vec<u32> = note
+        .pages
+        .iter()
+        .flat_map(|p| &p.elements)
+        .filter_map(|e| match e {
+            Element::Voice(v) => v.source_bind_id,
+            _ => None,
+        })
+        .collect();
+    src.page_voice_ids
+        .iter()
+        .copied()
+        .filter(|id| !kept.contains(id))
+        .collect()
 }
 
 /// Serialises the note to `.sdocx` bytes.
 pub fn save_bytes(note: &Note) -> Result<(Vec<u8>, SaveReport), Error> {
+    if note.text_locked() && note.text_changed() {
+        return Err(Error::Format(tr().text_locked.into()));
+    }
+    write_bytes(note)
+}
+
+pub(crate) fn write_bytes(note: &Note) -> Result<(Vec<u8>, SaveReport), Error> {
     let now = now_us();
     let mut report = SaveReport::default();
     let src = note.source.as_deref();
@@ -305,8 +352,13 @@ pub fn save_bytes(note: &Note) -> Result<(Vec<u8>, SaveReport), Error> {
     }
 
     let originals: Vec<MediaFile> = src.map(|s| s.media.clone()).unwrap_or_default();
+    let removed = src.map(|s| removed_voices(note, s)).unwrap_or_default();
+    let next_bind = originals.iter().map(|m| m.bind_id + 1).max().unwrap_or(0);
+    let (dropped, originals): (Vec<MediaFile>, Vec<MediaFile>) = originals
+        .into_iter()
+        .partition(|m| removed.contains(&m.bind_id));
     let mut media = MediaTable {
-        next_bind: originals.iter().map(|m| m.bind_id + 1).max().unwrap_or(0),
+        next_bind,
         entries: originals,
         by_data: HashMap::new(),
         now,
@@ -345,26 +397,29 @@ pub fn save_bytes(note: &Note) -> Result<(Vec<u8>, SaveReport), Error> {
     let vpad = src
         .and_then(|s| s.note_dims)
         .map_or(DEFAULT_NOTE_VERTICAL_PADDING, |d| d.2);
-    let width = pages
-        .iter()
-        .map(|p| p.width)
-        .max()
+    // Pages can be wider than the note: their heights count at the note's own width.
+    let width = src
+        .and_then(|s| s.note_dims)
+        .map(|d| d.0)
+        .filter(|w| *w > 0)
+        .or_else(|| pages.iter().map(|p| p.width).max())
         .unwrap_or(Note::DEFAULT_WIDTH);
-    let height: u32 =
-        pages.iter().map(|p| p.height).sum::<u32>() + vpad * (pages.len().saturating_sub(1) as u32);
+    let height = note_height(&pages, width, vpad);
 
-    let note_bytes = match (src, note.text_changed()) {
-        (Some(s), false) if s.note_bytes.is_some() => {
-            let original = s.note_bytes.as_ref().unwrap();
-            match s.note_dims {
-                Some((w, h, _)) if (w, h) != (width, height) => {
-                    patch_note_dims(original, (w, h), (width, height))
-                        .unwrap_or_else(|| original.to_vec())
-                }
-                _ => original.to_vec(),
+    let edited = match note.stored_text() {
+        Some(stored) => match crate::text::set_note_text(stored, &note.title, &note.body, None) {
+            Ok(bytes) => Some(bytes),
+            Err(TextError::RemovesObject) => {
+                return Err(Error::Format(tr().text_keeps_objects.into()));
             }
-        }
-        _ => {
+            Err(TextError::Unsupported) if !note.text_changed() => Some(stored.to_vec()),
+            Err(TextError::Unsupported) => None,
+        },
+        None => None,
+    };
+    let note_bytes = match edited {
+        Some(bytes) => crate::text::with_size(&bytes, width, height).unwrap_or(bytes),
+        None => {
             if src.is_some() {
                 report.notes.push(tr().text_simplified.into());
             }
@@ -406,6 +461,9 @@ pub fn save_bytes(note: &Note) -> Result<(Vec<u8>, SaveReport), Error> {
                 name.as_str(),
                 "note.note" | "pageIdInfo.dat" | "end_tag.bin"
             ) || (name.ends_with(".page") && !name.contains('/'))
+                || dropped
+                    .iter()
+                    .any(|m| name.strip_prefix("media/") == Some(m.file_name.as_str()))
                 || entries.iter().any(|(n, _)| n == name);
             if !handled {
                 entries.push((name.clone(), data.to_vec()));
@@ -425,4 +483,18 @@ pub fn save(note: &Note, path: impl AsRef<std::path::Path>) -> Result<SaveReport
     std::fs::write(&tmp, &bytes)?;
     std::fs::rename(&tmp, path)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wider_pages_count_at_the_width_of_the_note() {
+        // Sizes that Samsung Notes stored: 24 pages in a note of 1440 x 49600.
+        let pages = vec![Page::blank(1848, 2613, 0); 24];
+        assert_eq!(note_height(&pages, 1440, 32), 49600);
+        let pages = vec![Page::blank(1440, 2036, 0); 24];
+        assert_eq!(note_height(&pages, 1440, 32), 49600);
+    }
 }

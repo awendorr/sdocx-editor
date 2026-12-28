@@ -485,6 +485,42 @@ pub fn encode_image(rect: Rect, bind_id: u32, page_w: u32, page_h: u32, now: u64
     finish_object(3, &id, now, &payload)
 }
 
+/// Encodes a voice recording that refers to media `bind_id`, laid out like the
+/// objects Samsung Notes writes.
+pub fn encode_voice(
+    v: &crate::model::Voice,
+    bind_id: u32,
+    page_w: u32,
+    page_h: u32,
+    now: u64,
+) -> EncodedObject {
+    let id = crate::bin::samsung_uuid();
+    let mut base = Buf::new();
+    base.u32(122)
+        .u16(0)
+        .u32(105)
+        .bytes(&[0x02, 0xbf, 0x01, 0x04, 0x00, 0xe0, 0x00, 0x00])
+        .u32(4000)
+        .u16(36);
+    base.bytes(&object_id_bytes(&id)).u64(now);
+    for e in [v.rect.left, v.rect.top, v.rect.right, v.rect.bottom] {
+        base.f64(e as f64);
+    }
+    base.u32(0)
+        .u8(0)
+        .u64(now)
+        .u32(page_w.max(1))
+        .u32(page_h.max(1))
+        .u8(1);
+    let mut payload = base.into_inner();
+    payload.extend(crate::voice::record(
+        bind_id,
+        &v.title,
+        v.duration.unwrap_or(0),
+    ));
+    finish_object(crate::voice::OBJECT_TYPE, &id, now, &payload)
+}
+
 /// Builds a layer record. Returns the bytes and the layer hash.
 pub fn layer_record(
     header: Option<(&[u8], usize)>,
@@ -739,7 +775,8 @@ pub fn media_info(version: u32, entries: &[Vec<u8>]) -> Vec<u8> {
     d.into_inner()
 }
 
-/// Writes a ZIP the way Samsung Notes does: deflated entries, then the raw end
+/// Writes a ZIP the way Samsung Notes does: deflated entries (recordings are only
+/// stored, since they are already compressed), then the raw end
 /// tag appended after the end-of-central-directory record.
 pub fn write_zip(entries: &[(String, Vec<u8>)], trailing: Option<&[u8]>) -> Vec<u8> {
     use std::io::Write;
@@ -748,16 +785,23 @@ pub fn write_zip(entries: &[(String, Vec<u8>)], trailing: Option<&[u8]>) -> Vec<
     let mut out = Buf::new();
     let mut central = Buf::new();
     for (name, data) in entries {
-        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-        enc.write_all(data).expect("in-memory write");
-        let compressed = enc.finish().expect("in-memory write");
+        let stored = name.starts_with("media/") && crate::voice::is_audio(name, data);
+        let (flags, method, compressed) = if stored {
+            (0x0800, 0, std::borrow::Cow::Borrowed(data.as_slice()))
+        } else {
+            let mut enc =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(data).expect("in-memory write");
+            let deflated = enc.finish().expect("in-memory write");
+            (FLAGS, 8, std::borrow::Cow::Owned(deflated))
+        };
         let crc = crc32fast::hash(data);
         let offset = out.len() as u32;
         let name_b = name.as_bytes();
         out.u32(0x0403_4B50)
             .u16(20)
-            .u16(FLAGS)
-            .u16(8)
+            .u16(flags)
+            .u16(method)
             .u16(0)
             .u16(DOS_DATE)
             .u32(crc);
@@ -770,8 +814,8 @@ pub fn write_zip(entries: &[(String, Vec<u8>)], trailing: Option<&[u8]>) -> Vec<
             .u32(0x0201_4B50)
             .u16(20)
             .u16(20)
-            .u16(FLAGS)
-            .u16(8)
+            .u16(flags)
+            .u16(method)
             .u16(0)
             .u16(DOS_DATE)
             .u32(crc);

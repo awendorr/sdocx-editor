@@ -10,6 +10,7 @@ use crate::Error;
 use crate::bin::{identity_hash, rd_str16, rd_u16, rd_u32, rd_u64, sha256};
 use crate::i18n::{fill, tr};
 use crate::model::*;
+use crate::voice;
 
 /// Reads every entry of the archive, relative to the folder holding `note.note`.
 #[allow(clippy::type_complexity)]
@@ -238,6 +239,7 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
         .collect();
 
     let mut pages = Vec::new();
+    let mut page_voice_ids: Vec<u32> = Vec::new();
     let mut unsupported: HashMap<ObjectKind, usize> = HashMap::new();
     for (page, stored) in doc.pages.iter().zip(parsed.stored_pages.iter()) {
         let Some(src) = stored
@@ -296,6 +298,23 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
             };
             let dec = decoded.get(&so.payload_offset).map(|o| o.content.clone());
             let simple = so.children.is_empty();
+            if raw.object_type == voice::OBJECT_TYPE
+                && let Some(info) = voice::parse(voice::payload(&raw))
+                && let Some(m) = media.iter().find(|m| m.bind_id == info.media_id)
+                && let Ok(base) = so.base_metadata(&src)
+            {
+                page_voice_ids.push(info.media_id);
+                elements.push(Element::Voice(Voice {
+                    rect: rect_of(&base.bbox),
+                    title: info.title,
+                    duration: info.duration,
+                    data: m.data.clone(),
+                    name: m.file_name.clone(),
+                    raw: Some(raw),
+                    source_bind_id: Some(info.media_id),
+                }));
+                continue;
+            }
             let el = match (&dec, simple) {
                 (Some(PageObjectContent::Stroke(s)), true) => Some(Element::Stroke(Stroke {
                     points: s.points.iter().map(|p| [p.x as f32, p.y as f32]).collect(),
@@ -416,7 +435,52 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
         .as_ref()
         .map(|t| t.text.clone())
         .unwrap_or_default();
+    // Recordings inside the typed text, then audio files nothing refers to.
+    let spans = parsed
+        .note
+        .as_ref()
+        .map(|n| n.body.object_spans.as_slice())
+        .unwrap_or_default();
+    let mut used = page_voice_ids.clone();
+    let mut loose_recordings = Vec::new();
+    for info in spans
+        .iter()
+        .filter(|s| s.object_type == sdocx::ObjectType::Voice)
+        .filter_map(|s| voice::parse(&s.object_data))
+    {
+        if let Some(m) = media.iter().find(|m| m.bind_id == info.media_id) {
+            used.push(info.media_id);
+            loose_recordings.push(Recording {
+                title: info.title,
+                duration: info.duration,
+                data: m.data.clone(),
+                name: m.file_name.clone(),
+                place: RecordingPlace::Text,
+            });
+        }
+    }
+    for m in &media {
+        if voice::is_audio_file(&m.file_name) && !used.contains(&m.bind_id) {
+            loose_recordings.push(Recording {
+                title: String::new(),
+                duration: None,
+                data: m.data.clone(),
+                name: m.file_name.clone(),
+                place: RecordingPlace::Unplaced,
+            });
+        }
+    }
+    // A recording that is also in the text or on another layer keeps its audio.
+    page_voice_ids.retain(|id| {
+        !loose_recordings
+            .iter()
+            .any(|r| r.name.starts_with(&format!("{id}@")))
+    });
     let source = NoteSource {
+        loose_recordings,
+        page_voice_ids,
+        text_objects: spans.len(),
+        text_in_place: get("note.note").is_some_and(|b| crate::text::is_supported(&b)),
         note_bytes: get("note.note"),
         end_tag: get("end_tag.bin"),
         media,
@@ -443,8 +507,13 @@ pub fn open_bytes(bytes: &[u8]) -> Result<Note, Error> {
     Ok(Note {
         title,
         body,
+        text_bytes: None,
         pages,
-        density: meta.document_density(),
+        density: crate::render::density(meta),
+        size_delta: meta
+            .body_font_size_delta
+            .filter(|d| *d != i32::MIN)
+            .unwrap_or(0) as f32,
         source: Some(Arc::new(source)),
         warnings,
         diagnostics,

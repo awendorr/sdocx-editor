@@ -9,9 +9,13 @@ use eframe::egui::{
 use sdocx_edit::i18n::{Lang, fill, set_language, tr};
 use sdocx_edit::{self as model, Element, Note, Page, RenderMode};
 
+use crate::audio;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::worker::{Job, Output, TexKey, Worker};
+
+mod body_text;
+mod recordings;
 
 /// Gap between pages in page units.
 const PAGE_GAP: f32 = 40.0;
@@ -144,10 +148,13 @@ struct Snapshot {
     pages: Vec<Page>,
     title: String,
     body: String,
+    /// The stored text with its formatting.
+    text: Option<Arc<Vec<u8>>>,
 }
 
 struct PageTex {
     tex: egui::TextureHandle,
+    lines: Vec<model::BodyLine>,
     key: TexKey,
 }
 
@@ -171,11 +178,15 @@ pub struct EditorApp {
     selection: Option<(usize, usize)>,
     /// Text box being typed into, edited in place on the page.
     editing_text: Option<(usize, usize)>,
+    /// Typed text of the note being edited in place.
+    editing_body: Option<body_text::BodyEdit>,
+    /// Text changed in the side panel may not fit on its page any more.
+    unsettled_text: bool,
     current_page: usize,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
-    /// Snapshot taken when a text edit started (pushed on first change).
-    text_edit_snapshot: Option<Snapshot>,
+    /// The current text edit already has its undo step.
+    text_undo_saved: bool,
     // Drawing state
     drawing: Option<(usize, Vec<[f32; 2]>)>,
     dragging: Option<(usize, usize, Pos2)>,
@@ -199,6 +210,9 @@ pub struct EditorApp {
     show_about: bool,
     show_pages: bool,
     show_body: bool,
+    show_recordings: bool,
+    audio: recordings::Audio,
+    ctx: egui::Context,
     tool_popup: bool,
     /// Screen rectangle of the selected element, for the floating action bar.
     selection_anchor: Option<Rect>,
@@ -386,6 +400,7 @@ impl EditorApp {
             .unwrap_or_default();
         theme::apply(&cc.egui_ctx, settings.dark);
         apply_language(settings.language);
+        body_text::add_fonts(&cc.egui_ctx);
         let mut app = Self {
             note: Note::new(),
             path: None,
@@ -398,10 +413,12 @@ impl EditorApp {
             preview: false,
             selection: None,
             editing_text: None,
+            editing_body: None,
+            unsettled_text: false,
             current_page: 0,
             undo: Vec::new(),
             redo: Vec::new(),
-            text_edit_snapshot: None,
+            text_undo_saved: false,
             drawing: None,
             dragging: None,
             erasing: false,
@@ -421,12 +438,16 @@ impl EditorApp {
             show_about: false,
             show_pages: false,
             show_body: false,
+            show_recordings: false,
+            audio: recordings::Audio::default(),
+            ctx: cc.egui_ctx.clone(),
             tool_popup: false,
             selection_anchor: None,
             pending: None,
             scroll_to_page: None,
             focus_text: false,
         };
+        app.report_recovered();
         if let Some(p) = open {
             app.open_path(p);
         }
@@ -440,6 +461,7 @@ impl EditorApp {
             pages: self.note.pages.clone(),
             title: self.note.title.clone(),
             body: self.note.body.clone(),
+            text: self.note.stored_text().cloned(),
         }
     }
 
@@ -468,9 +490,11 @@ impl EditorApp {
         self.note.pages = s.pages;
         self.note.title = s.title;
         self.note.body = s.body;
+        self.note.text_bytes = s.text;
         self.selection = None;
         self.editing_text = None;
-        self.text_edit_snapshot = None;
+        self.editing_body = None;
+        self.text_undo_saved = false;
         self.erase_masks.clear();
         for id in changed {
             self.bump_page(&id);
@@ -519,7 +543,9 @@ impl EditorApp {
         self.redo.clear();
         self.selection = None;
         self.editing_text = None;
-        self.text_edit_snapshot = None;
+        self.editing_body = None;
+        self.unsettled_text = false;
+        self.text_undo_saved = false;
         self.current_page = 0;
         self.fit_pending = true;
         self.textures.clear();
@@ -529,6 +555,7 @@ impl EditorApp {
         self.erase_masks.clear();
         self.text_version += 1;
         self.scroll_to_page = Some(0);
+        self.follow_document();
     }
 
     fn open_path(&mut self, path: PathBuf) {
@@ -586,6 +613,7 @@ impl EditorApp {
     /// Returns true when the note was saved.
     fn save(&mut self, save_as: bool) -> bool {
         self.finish_text_edit();
+        self.settle_drawer_text();
         let target = match (&self.path, save_as || self.opened_not_saved) {
             (Some(p), false) => Some(p.clone()),
             _ => {
@@ -635,6 +663,7 @@ impl EditorApp {
                     }
                     Err(e) => self.errors.push(fill(tr().reopen_failed, &[&e])),
                 }
+                self.forget_recording_files();
                 self.opened_not_saved = false;
                 self.modified = false;
                 self.settings.last_dir = target.parent().map(PathBuf::from);
@@ -780,7 +809,7 @@ impl EditorApp {
 
     fn delete_selection(&mut self) {
         self.editing_text = None;
-        self.text_edit_snapshot = None;
+        self.text_undo_saved = false;
         if let Some((p, i)) = self.selection.take()
             && p < self.note.pages.len()
             && i < self.note.pages[p].elements.len()
@@ -792,6 +821,12 @@ impl EditorApp {
     }
 
     fn request_action(&mut self, action: Pending) {
+        if self.recording_active() {
+            self.errors.push(tr().finish_recording_first.into());
+            self.show_recordings = true;
+            self.show_body = false;
+            return;
+        }
         if self.modified {
             self.pending = Some(action);
         } else {
@@ -820,6 +855,11 @@ impl EditorApp {
             text_version: self.text_version,
             mode_full: self.preview,
             inverted: self.dark_pages(),
+            without_text: !self.preview
+                && self
+                    .editing_body
+                    .as_ref()
+                    .is_some_and(|e| self.note.pages.get(e.page).is_some_and(|p| p.id == page.id)),
             scale_q,
         }
     }
@@ -827,7 +867,12 @@ impl EditorApp {
     fn poll_worker(&mut self, ctx: &egui::Context) {
         while let Ok(out) = self.worker.rx.try_recv() {
             match out {
-                Output::Page { id, key, image } => {
+                Output::Page {
+                    id,
+                    key,
+                    image,
+                    lines,
+                } => {
                     let color = egui::ColorImage::from_rgba_unmultiplied(
                         [image.width as usize, image.height as usize],
                         &image.pixels,
@@ -841,10 +886,10 @@ impl EditorApp {
                         }
                     }
                     if key.scale_q == 0 {
-                        self.thumbs.insert(id, PageTex { tex, key });
+                        self.thumbs.insert(id, PageTex { tex, lines, key });
                         continue;
                     }
-                    self.textures.insert(id, PageTex { tex, key });
+                    self.textures.insert(id, PageTex { tex, lines, key });
                 }
                 Output::Error(e) => {
                     if !self.errors.contains(&e) {
@@ -919,6 +964,7 @@ impl EditorApp {
                     mode_full: false,
                     inverted: self.dark_pages(),
                     text_version: 0,
+                    without_text: false,
                     ..self.tex_key(page, 0)
                 };
                 self.thumbs
@@ -962,10 +1008,11 @@ impl EditorApp {
 
     /// Ends in-place text editing; an empty new text box is dropped.
     fn finish_text_edit(&mut self) {
+        self.finish_body_edit();
         let Some((pi, ei)) = self.editing_text.take() else {
             return;
         };
-        self.text_edit_snapshot = None;
+        self.text_undo_saved = false;
         let empty = matches!(
             self.note.pages.get(pi).and_then(|p| p.elements.get(ei)),
             Some(Element::Text(t)) if t.text.trim().is_empty() && t.raw.is_none()
@@ -983,7 +1030,7 @@ impl EditorApp {
         self.finish_text_edit();
         self.selection = Some((pi, ei));
         self.editing_text = Some((pi, ei));
-        self.text_edit_snapshot = None;
+        self.text_undo_saved = false;
         self.focus_text = true;
     }
 
@@ -1043,7 +1090,7 @@ impl EditorApp {
             self.request_action(Pending::New);
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.editing_text.is_some() {
+            if self.editing_text.is_some() || self.editing_body.is_some() {
                 self.finish_text_edit();
             } else {
                 self.selection = None;
@@ -1102,24 +1149,23 @@ impl EditorApp {
                     self.show_pages = !self.show_pages;
                 }
                 ui.add_space(4.0);
-                let before = self.snapshot_if_needed();
-                let title_w = (ui.available_width() - 330.0).clamp(120.0, 520.0);
-                let r = ui.add(
+                let old = (self.note.title.clone(), self.note.body.clone());
+                let title_w = (ui.available_width() - 370.0).clamp(120.0, 520.0);
+                let locked = self.note.text_locked();
+                let r = ui.add_enabled(
+                    !locked,
                     egui::TextEdit::singleline(&mut self.note.title)
                         .hint_text(tr().title_hint)
                         .font(FontId::proportional(20.0))
                         .frame(Frame::NONE)
                         .desired_width(title_w),
                 );
+                let r = r.on_disabled_hover_text(tr().text_locked);
                 if r.changed() {
-                    if let Some(s) = before {
-                        self.push_undo_snapshot(s);
-                    }
-                    self.text_version += 1;
-                    self.modified = true;
+                    self.text_edited(old, None);
                 }
                 if r.lost_focus() {
-                    self.text_edit_snapshot = None;
+                    self.text_undo_saved = false;
                 }
                 if self.modified {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
@@ -1140,6 +1186,20 @@ impl EditorApp {
                         .clicked()
                     {
                         self.show_body = !self.show_body;
+                        self.show_recordings = false;
+                    }
+                    if icon_button(
+                        ui,
+                        &pal,
+                        Icon::Mic,
+                        self.show_recordings,
+                        tr().recordings,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.show_recordings = !self.show_recordings;
+                        self.show_body = false;
                     }
                     vsep(ui, &pal);
                     ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
@@ -1181,6 +1241,9 @@ impl EditorApp {
         ui.separator();
         if menu_item(ui, tr().insert_image_menu, "").clicked() {
             self.insert_image();
+        }
+        if menu_item(ui, tr().add_audio, "").clicked() {
+            self.add_audio_dialog();
         }
         if menu_item(ui, tr().add_page_after_current, "").clicked() {
             self.add_page();
@@ -1687,7 +1750,14 @@ impl EditorApp {
                 .small()
                 .color(pal.weak),
         );
-        if self.note.source.is_some() && self.note.text_changed() {
+        if self.note.text_locked() {
+            ui.label(
+                egui::RichText::new(tr().text_locked)
+                    .small()
+                    .color(pal.danger),
+            );
+        }
+        if self.note.text_simplifies() && self.note.text_changed() {
             ui.label(
                 egui::RichText::new(tr().note_text_changed)
                     .small()
@@ -1695,13 +1765,12 @@ impl EditorApp {
             );
         }
         ui.add_space(4.0);
-        let before = self.snapshot_if_needed();
-        let r = egui::ScrollArea::vertical()
+        let old = (self.note.title.clone(), self.note.body.clone());
+        let out = egui::ScrollArea::vertical()
             .id_salt("body")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_enabled(
-                    !self.preview,
+                ui.add_enabled_ui(!self.preview && !self.note.text_locked(), |ui| {
                     egui::TextEdit::multiline(&mut self.note.body)
                         .hint_text(tr().type_text_hint)
                         .desired_width(f32::INFINITY)
@@ -1711,29 +1780,23 @@ impl EditorApp {
                                 .fill(pal.surface_alt)
                                 .corner_radius(CornerRadius::same(10))
                                 .inner_margin(Margin::same(10)),
-                        ),
-                )
+                        )
+                        .show(ui)
+                })
+                .inner
             })
             .inner;
-        if r.changed() {
-            if let Some(s) = before {
-                self.push_undo_snapshot(s);
-            }
-            self.text_version += 1;
-            self.modified = true;
+        if out.response.gained_focus() {
+            self.finish_text_edit();
         }
-        if r.lost_focus() {
-            self.text_edit_snapshot = None;
+        if out.response.changed() {
+            let cursor = out.cursor_range.map(|r| usize::from(r.primary.index));
+            self.unsettled_text |= self.text_edited(old, cursor);
         }
-    }
-
-    /// Takes a snapshot at the start of a text edit, for a single undo step per edit.
-    fn snapshot_if_needed(&mut self) -> Option<Snapshot> {
-        if self.text_edit_snapshot.is_none() {
-            self.text_edit_snapshot = Some(self.snapshot());
-            return self.text_edit_snapshot.clone();
+        if out.response.lost_focus() {
+            self.text_undo_saved = false;
+            self.settle_drawer_text();
         }
-        None
     }
 
     fn page_offsets(&self) -> Vec<f32> {
@@ -1818,6 +1881,7 @@ impl EditorApp {
                     mid >= top && mid < bottom
                 }) && !response.is_pointer_button_down_on()
                     && self.editing_text.is_none()
+                    && self.editing_body.is_none()
                     && ctx.input(|i| i.smooth_scroll_delta.y != 0.0)
                 {
                     self.current_page = pi;
@@ -1886,8 +1950,9 @@ impl EditorApp {
                             continue;
                         }
                         let el = self.note.pages[pi].elements[ei].clone();
-                        if el.raw().is_some() {
-                            continue; // drawn by the renderer
+                        // Recordings are always drawn here, never by the renderer.
+                        if el.raw().is_some() && !matches!(el, Element::Voice(_)) {
+                            continue;
                         }
                         self.paint_element(&ctx, &painter, &el, &|x, y| to_screen(pi, x, y), zoom);
                     }
@@ -1935,6 +2000,7 @@ impl EditorApp {
                 }
                 // In-place text editing.
                 self.text_editor(ui, &to_screen, zoom, &pal);
+                self.body_editor(ui, &to_screen, zoom, &pal);
             }
 
             // Page numbers.
@@ -2032,7 +2098,11 @@ impl EditorApp {
                 _ if self.preview || over_button => None,
                 Tool::Pen | Tool::Highlighter | Tool::Eraser => Some(egui::CursorIcon::Crosshair),
                 Tool::Text => Some(egui::CursorIcon::Text),
-                Tool::Select => None,
+                Tool::Select => response
+                    .hover_pos()
+                    .and_then(&from_screen)
+                    .filter(|&(pi, p)| self.hit_test(pi, p).is_none() && self.on_body_text(pi, p))
+                    .map(|_| egui::CursorIcon::Text),
             };
             if let Some(c) = cursor
                 && response.hovered()
@@ -2092,11 +2162,10 @@ impl EditorApp {
             EStroke::new(1.5, pal.accent),
             StrokeKind::Outside,
         );
-        let size = (t.font_size * self.note.density * zoom).max(4.0);
+        let size = (self.note.text_size(t.font_size) * zoom).max(4.0);
         let color = ink(inv, from_argb(t.color | 0xFF00_0000));
         let pad = Vec2::new(8.0 * zoom, 4.0 * zoom);
         let mut text = t.text.clone();
-        let before = self.snapshot_if_needed();
         let mut child = ui.new_child(UiBuilder::new().max_rect(r.shrink2(pad)));
         let out = egui::TextEdit::multiline(&mut text)
             .id(Id::NULL.with(("edit-text", pi, ei)))
@@ -2111,8 +2180,8 @@ impl EditorApp {
             out.response.request_focus();
         }
         if out.response.changed() {
-            if let Some(s) = before {
-                self.push_undo_snapshot(s);
+            if !std::mem::replace(&mut self.text_undo_saved, true) {
+                self.push_undo();
             }
             let need = (out.galley.size().y + pad.y * 2.0 + 4.0) / zoom;
             if let Some(Element::Text(t)) = self.note.pages[pi].elements.get_mut(ei) {
@@ -2215,6 +2284,16 @@ impl EditorApp {
                                         }
                                         self.page_changed(pi);
                                     }
+                                }
+                            }
+                            Element::Voice(v) => {
+                                let label = if self.voice_playing(v) {
+                                    tr().pause
+                                } else {
+                                    tr().play
+                                };
+                                if ui.button(label).clicked() {
+                                    self.toggle_play(&v.data, v.duration);
                                 }
                             }
                             Element::Opaque(o) => {
@@ -2395,7 +2474,7 @@ impl EditorApp {
                         StrokeKind::Inside,
                     );
                 }
-                let size = (t.font_size * self.note.density * zoom).max(1.0);
+                let size = (self.note.text_size(t.font_size) * zoom).max(1.0);
                 let galley = painter.layout(
                     t.text.clone(),
                     FontId::proportional(size),
@@ -2432,6 +2511,13 @@ impl EditorApp {
                     }
                 }
             }
+            Element::Voice(v) => {
+                let r = Rect::from_min_max(
+                    to_screen(v.rect.left, v.rect.top),
+                    to_screen(v.rect.right, v.rect.bottom),
+                );
+                self.paint_voice(painter, r, v);
+            }
             Element::Opaque(_) => {}
         }
     }
@@ -2461,7 +2547,9 @@ impl EditorApp {
         let pos = response.interact_pointer_pos().or(response.hover_pos());
         let Some(pos) = pos else { return };
         // A click on the page outside the text being typed ends the edit.
-        if self.editing_text.is_some() && (response.clicked() || response.drag_started()) {
+        if (self.editing_text.is_some() || self.editing_body.is_some())
+            && (response.clicked() || response.drag_started())
+        {
             self.finish_text_edit();
             if self.tool == Tool::Text {
                 return;
@@ -2549,6 +2637,14 @@ impl EditorApp {
                     self.current_page = pi;
                     let hit = self.hit_test(pi, p);
                     self.selection = hit.map(|i| (pi, i));
+                    if response.clicked() {
+                        if let Some(i) = hit {
+                            self.click_voice(pi, i, p);
+                        } else if self.on_body_text(pi, p) {
+                            self.start_body_edit(pi, p);
+                            return;
+                        }
+                    }
                     if response.drag_started()
                         && let Some(i) = hit
                         && self.note.pages[pi].elements[i].is_movable()
@@ -2580,10 +2676,14 @@ impl EditorApp {
                         self.start_text_edit(pi, i);
                         return;
                     }
+                    if self.on_body_text(pi, p) {
+                        self.start_body_edit(pi, p);
+                        return;
+                    }
                     let page_w = self.note.pages[pi].width as f32;
                     let size = self.settings.text_size * self.text_scale(pi);
                     let w = (page_w * 0.5).min(page_w - p[0]).max(120.0);
-                    let h = size * self.note.density * 1.6 + 16.0;
+                    let h = self.note.text_size(size) * 1.6 + 16.0;
                     self.push_undo();
                     self.note.pages[pi]
                         .elements
@@ -2649,7 +2749,10 @@ impl EditorApp {
                 let action = self.pending.take().unwrap();
                 let proceed = match c {
                     0 => self.save(false),
-                    1 => true,
+                    1 => {
+                        self.forget_recording_files();
+                        true
+                    }
                     _ => false,
                 };
                 if proceed {
@@ -2687,12 +2790,13 @@ impl EditorApp {
                 .default_pos([360.0, 160.0])
                 .show(ctx, |ui| {
                     let counts = self.note.pages.iter().flat_map(|p| &p.elements).fold(
-                        [0usize; 4],
+                        [0usize; 5],
                         |mut c, e| {
                             c[match e {
                                 Element::Stroke(_) => 0,
                                 Element::Text(_) => 1,
                                 Element::Image(_) => 2,
+                                Element::Voice(_) => 4,
                                 Element::Opaque(_) => 3,
                             }] += 1;
                             c
@@ -2708,6 +2812,10 @@ impl EditorApp {
                             &counts[3],
                         ],
                     ));
+                    let recordings = self.note.recordings().len();
+                    if recordings > 0 {
+                        ui.label(format!("{}: {recordings}", tr().recordings));
+                    }
                     if self.note.pages.iter().any(|p| p.has_special_background) {
                         ui.label(tr().special_background);
                     }
@@ -2750,6 +2858,7 @@ impl EditorApp {
                     ui.label(tr().works_heading);
                     ui.label(tr().works_read);
                     ui.label(tr().works_edit);
+                    ui.label(tr().works_audio);
                     ui.label(tr().works_untouched);
                     ui.label(tr().works_pdf);
                     ui.separator();
@@ -2779,6 +2888,7 @@ impl eframe::App for EditorApp {
         let ctx = ui.ctx().clone();
         let pal = self.pal();
         self.poll_worker(&ctx);
+        self.poll_audio(&ctx);
 
         // .sdocx files dropped onto the window (images are handled by the canvas).
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -2798,15 +2908,23 @@ impl eframe::App for EditorApp {
             if ext == "sdocx" {
                 self.request_action(Pending::Open(Some(p)));
                 break;
+            } else if audio::EXTS.contains(&ext.as_str()) {
+                self.add_audio_path(p);
             } else if !IMAGE_EXTS.contains(&ext.as_str()) {
                 self.errors.push(tr().drop_unsupported.into());
             }
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) && self.modified && self.pending.is_none()
+        if ctx.input(|i| i.viewport().close_requested())
+            && (self.modified || self.recording_active())
+            && self.pending.is_none()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(Pending::Quit);
+            if self.recording_active() {
+                self.request_action(Pending::Quit); // explains what to do first
+            } else {
+                self.pending = Some(Pending::Quit);
+            }
         }
 
         self.handle_shortcuts(&ctx);
@@ -2852,6 +2970,14 @@ impl eframe::App for EditorApp {
                 .default_size(320.0)
                 .size_range(240.0..=600.0)
                 .show(ui, |ui| self.body_drawer(ui));
+        }
+        if self.show_recordings {
+            egui::Panel::right("recordings")
+                .frame(drawer)
+                .resizable(true)
+                .default_size(300.0)
+                .size_range(240.0..=480.0)
+                .show(ui, |ui| self.recordings_drawer(ui));
         }
         let canvas_rect = egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.canvas))

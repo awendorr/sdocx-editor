@@ -194,7 +194,11 @@ fn body_and_title_edits_are_saved() {
     note.title = "Kuzgun".into();
     note.body = format!("{}\nYeni satır: İstanbul'da güneşli bir gün.", note.body);
     let (out, report) = save_bytes(&note).unwrap();
-    assert!(!report.notes.is_empty());
+    assert!(
+        report.notes.is_empty(),
+        "formatting is kept: {:?}",
+        report.notes
+    );
     assert_clean(&out);
     let again = open_bytes(&out).unwrap();
     assert_eq!(again.title, "Kuzgun");
@@ -327,4 +331,52 @@ fn empty_text_boxes_are_not_written() {
         )),
         0
     );
+}
+
+/// Styles of every character, to compare them before and after an edit.
+fn looks(note: &Note) -> Vec<(u16, text::TextStyle)> {
+    let units: Vec<u16> = note.body.encode_utf16().collect();
+    text::body_styles(note.stored_text().unwrap())
+        .into_iter()
+        .flat_map(|(r, s)| r.map(move |i| (i, s.clone())))
+        .map(|(i, s)| (units[i], s))
+        .collect()
+}
+
+#[test]
+fn editing_the_text_keeps_its_formatting() {
+    let mut note = open_bytes(&fixture("raven.sdocx")).unwrap();
+    assert!(!note.text_locked() && !note.text_simplifies());
+    let before = looks(&note);
+    let at = note.body.char_indices().nth(40).unwrap().0;
+    note.body.insert_str(at, "new ");
+    note.text_edited(Some(44)).unwrap();
+    let (out, _) = save_bytes(&note).unwrap();
+    assert_clean(&out);
+    let again = open_bytes(&out).unwrap();
+    assert_eq!(again.body, note.body);
+    let mut after = looks(&again);
+    let added: Vec<_> = after.drain(40..44).collect();
+    assert_eq!(after, before);
+    assert!(added.iter().all(|(_, s)| *s == before[39].1));
+}
+
+#[test]
+fn text_that_no_longer_fits_continues_on_the_next_page() {
+    let mut note = open_bytes(&fixture("raven.sdocx")).unwrap();
+    let pages = note.pages.len();
+    let line = "Una línea más de texto para llenar la página.\n".repeat(200);
+    note.body.insert_str(0, &line);
+    note.text_edited(None).unwrap();
+    settle_text(&mut note, 0).unwrap();
+    let (out, _) = save_bytes(&note).unwrap();
+    assert_clean(&out);
+    let again = open_bytes(&out).unwrap();
+    assert_eq!(again.body, note.body);
+    if again.text_on_page(0).is_some() {
+        assert!(again.pages.len() > pages);
+        for page in render_svgs(&again, RenderMode::Full).unwrap() {
+            assert!(page.lines.iter().all(|l| l.bottom <= page.height as f32));
+        }
+    }
 }

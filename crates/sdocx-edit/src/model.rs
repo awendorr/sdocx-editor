@@ -6,6 +6,7 @@
 //! written back byte-for-byte, so pen types and features this editor does not
 //! understand survive a save.
 
+use crate::text::TextError;
 use std::fmt;
 use std::sync::Arc;
 
@@ -133,7 +134,44 @@ pub struct Image {
     pub source_bind_id: Option<u32>,
 }
 
-/// An object this editor cannot edit (shapes, tables, formulas, voice, web cards…).
+/// A voice recording placed on a page.
+#[derive(Debug, Clone)]
+pub struct Voice {
+    pub rect: Rect,
+    pub title: String,
+    /// Length in whole seconds, when the note says it.
+    pub duration: Option<u32>,
+    pub data: Arc<Vec<u8>>,
+    /// File name used inside the archive's `media/` folder (without the bind-id prefix
+    /// for a new recording).
+    pub name: String,
+    pub raw: Option<RawObject>,
+    /// Media bind id of the original file, when the element came from a note.
+    pub source_bind_id: Option<u32>,
+}
+
+/// Where a recording is found in a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingPlace {
+    /// Page index and element index.
+    Page(usize, usize),
+    /// Inside the typed text.
+    Text,
+    /// The audio file is in the note but nothing visible refers to it.
+    Unplaced,
+}
+
+/// Any recording of a note, for listing and playing.
+#[derive(Debug, Clone)]
+pub struct Recording {
+    pub title: String,
+    pub duration: Option<u32>,
+    pub data: Arc<Vec<u8>>,
+    pub name: String,
+    pub place: RecordingPlace,
+}
+
+/// An object this editor cannot edit (shapes, tables, formulas, web cards…).
 /// It is drawn by the high-fidelity renderer and written back unchanged.
 #[derive(Debug, Clone)]
 pub struct Opaque {
@@ -149,6 +187,7 @@ pub enum Element {
     Stroke(Stroke),
     Text(TextBox),
     Image(Image),
+    Voice(Voice),
     Opaque(Opaque),
 }
 
@@ -158,6 +197,7 @@ impl Element {
             Element::Stroke(s) => s.bounds(),
             Element::Text(t) => t.rect,
             Element::Image(i) => i.rect,
+            Element::Voice(v) => v.rect,
             Element::Opaque(o) => o.bounds,
         }
     }
@@ -166,6 +206,7 @@ impl Element {
             Element::Stroke(s) => s.raw.as_ref(),
             Element::Text(t) => t.raw.as_ref(),
             Element::Image(i) => i.raw.as_ref(),
+            Element::Voice(v) => v.raw.as_ref(),
             Element::Opaque(o) => Some(&o.raw),
         }
     }
@@ -175,6 +216,7 @@ impl Element {
             Element::Stroke(s) => s.raw = None,
             Element::Text(t) => t.raw = None,
             Element::Image(i) => i.raw = None,
+            Element::Voice(v) => v.raw = None,
             Element::Opaque(_) => {}
         }
     }
@@ -188,6 +230,18 @@ impl Element {
             }
             Element::Text(t) => t.rect = t.rect.translate(dx, dy),
             Element::Image(i) => i.rect = i.rect.translate(dx, dy),
+            Element::Voice(v) => {
+                let to = v.rect.translate(dx, dy);
+                // Keep the original record when only its position has to change.
+                if v.raw
+                    .as_mut()
+                    .is_some_and(|raw| !crate::voice::move_raw(raw, v.rect, to))
+                {
+                    v.raw = None;
+                }
+                v.rect = to;
+                return;
+            }
             Element::Opaque(_) => return,
         }
         self.touch();
@@ -269,6 +323,14 @@ pub struct NoteSource {
     /// `note.note` header width, height and vertical page padding.
     pub note_dims: Option<(u32, u32, u32)>,
     pub encrypted: bool,
+    /// Recordings that are not on a page: in the typed text, or not placed anywhere.
+    pub loose_recordings: Vec<Recording>,
+    /// Media ids of the recordings placed on the pages.
+    pub page_voice_ids: Vec<u32>,
+    /// Pictures, recordings and other objects inside the typed text.
+    pub text_objects: usize,
+    /// The text can be changed without losing its formatting (see [`crate::text`]).
+    pub text_in_place: bool,
 }
 
 /// What an item is that is kept but cannot be edited. Displayed in the current language.
@@ -347,9 +409,13 @@ pub struct Note {
     pub title: String,
     /// Keyboard text of the note body (flows over the pages in Samsung Notes).
     pub body: String,
+    /// `note.note` with the edits made to the title and body so far.
+    pub text_bytes: Option<Arc<Vec<u8>>>,
     pub pages: Vec<Page>,
     /// Samsung text sizes are multiplied by this (page width / 360) to get page units.
     pub density: f32,
+    /// Added to every Samsung text size of this note.
+    pub size_delta: f32,
     pub source: Option<Arc<NoteSource>>,
     /// Things the user should know about this note.
     pub warnings: Vec<Warning>,
@@ -372,21 +438,96 @@ impl Note {
         Self {
             title: String::new(),
             body: String::new(),
+            text_bytes: None,
             pages: vec![Page::blank(
                 Self::DEFAULT_WIDTH,
                 Self::DEFAULT_HEIGHT,
                 Self::DEFAULT_BACKGROUND,
             )],
             density: Self::DEFAULT_WIDTH as f32 / 360.0,
+            size_delta: 0.0,
             source: None,
             warnings: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
 
+    /// The typed text holds pictures, recordings or other objects and is stored in an
+    /// unknown way: it would have to be written again without them, so it cannot be edited.
+    pub fn text_locked(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|s| s.text_objects > 0 && !s.text_in_place)
+    }
+
+    /// Saving an edited text simplifies its formatting.
+    pub fn text_simplifies(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| !s.text_in_place)
+    }
+
+    /// The stored text, with its formatting, as last updated by [`Note::text_edited`].
+    pub fn stored_text(&self) -> Option<&Arc<Vec<u8>>> {
+        self.text_bytes
+            .as_ref()
+            .or_else(|| self.source.as_ref()?.note_bytes.as_ref())
+    }
+
+    /// Call after each change to `title` or `body`, so that the formatting around it is
+    /// kept. `cursor` is the UTF-16 position in `body` where the change ended, if known.
+    pub fn text_edited(&mut self, cursor: Option<usize>) -> Result<(), TextError> {
+        let Some(bytes) = self.stored_text() else {
+            return Ok(());
+        };
+        match crate::text::set_note_text(bytes, &self.title, &self.body, cursor) {
+            Ok(new) => self.text_bytes = Some(Arc::new(new)),
+            // The text is written again when saving.
+            Err(TextError::Unsupported) if !self.text_locked() => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Which part of the body each page shows, in UTF-16 positions, when stored.
+    pub fn text_on_page(&self, page: usize) -> Option<std::ops::Range<usize>> {
+        let (start, len) = *crate::text::sections(self.stored_text()?)?.get(page)?;
+        let start = usize::try_from(start).ok()?;
+        Some(start..start + usize::try_from(len).ok()?)
+    }
+
+    /// A Samsung text size in page units.
+    pub fn text_size(&self, size: f32) -> f32 {
+        (size + self.size_delta).max(1.0) * self.density
+    }
+
+    /// Every recording: those on pages first, in page order.
+    pub fn recordings(&self) -> Vec<Recording> {
+        let mut out = Vec::new();
+        for (pi, page) in self.pages.iter().enumerate() {
+            for (ei, e) in page.elements.iter().enumerate() {
+                if let Element::Voice(v) = e {
+                    out.push(Recording {
+                        title: v.title.clone(),
+                        duration: v.duration,
+                        data: v.data.clone(),
+                        name: v.name.clone(),
+                        place: RecordingPlace::Page(pi, ei),
+                    });
+                }
+            }
+        }
+        if let Some(s) = &self.source {
+            out.extend(s.loose_recordings.iter().cloned());
+        }
+        out
+    }
+
     pub fn text_changed(&self) -> bool {
         match &self.source {
-            Some(s) => s.original_title != self.title || s.original_body != self.body,
+            Some(s) => {
+                s.original_title != self.title
+                    || s.original_body != self.body
+                    || (self.text_bytes.is_some() && self.text_bytes != s.note_bytes)
+            }
             None => true,
         }
     }

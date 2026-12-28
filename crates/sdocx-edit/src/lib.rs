@@ -12,12 +12,15 @@ pub mod model;
 pub mod render;
 pub mod save;
 mod templates;
+pub mod text;
 pub mod verify;
+pub mod voice;
 
 pub use import::{open, open_bytes};
 pub use model::*;
 pub use render::{
-    PageSvg, Rasterizer, RenderMode, RgbaImage, export_pdf, render_pages, render_svgs,
+    BodyLine, PageSvg, Rasterizer, RenderMode, RgbaImage, export_pdf, render_pages, render_svgs,
+    settle_text,
 };
 pub use save::{SaveReport, save, save_bytes};
 pub use verify::{VerifyReport, verify_bytes};

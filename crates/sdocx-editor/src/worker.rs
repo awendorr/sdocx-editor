@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use sdocx_edit::{Note, Rasterizer, RenderMode, RgbaImage};
+use sdocx_edit::{BodyLine, Note, Rasterizer, RenderMode, RgbaImage};
 
 /// Identifies what a page texture shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,8 @@ pub struct TexKey {
     pub text_version: u64,
     pub mode_full: bool,
     pub inverted: bool,
+    /// The typed text is being edited, so the page is drawn without it.
+    pub without_text: bool,
     pub scale_q: u32,
 }
 
@@ -29,6 +31,7 @@ pub enum Output {
         id: String,
         key: TexKey,
         image: RgbaImage,
+        lines: Vec<BodyLine>,
     },
     Error(String),
     Done,
@@ -54,7 +57,13 @@ impl Worker {
                         job = newer;
                     }
                     let indices: Vec<usize> = job.pages.iter().map(|p| p.0).collect();
-                    match sdocx_edit::render_pages(&job.note, job.mode, Some(&indices)) {
+                    let without_text = job.pages.iter().find(|p| p.2.without_text).map(|p| p.0);
+                    match sdocx_edit::render_pages(
+                        &job.note,
+                        job.mode,
+                        Some(&indices),
+                        without_text,
+                    ) {
                         Ok(svgs) => {
                             for svg in svgs {
                                 let Some((_, id, key)) = job.pages.iter().find(|p| p.0 == svg.page)
@@ -77,6 +86,7 @@ impl Worker {
                                             id: id.clone(),
                                             key: *key,
                                             image,
+                                            lines: svg.lines,
                                         });
                                     }
                                     Err(e) => {
